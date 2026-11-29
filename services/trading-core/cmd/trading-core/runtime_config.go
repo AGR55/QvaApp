@@ -63,6 +63,22 @@ func coreConfigFromRuntime(config runtimeconfig.Config) core.Config {
 // reloadRuntime refresca el snapshot desde la base de datos como mucho una vez
 // por runtimeReloadInterval. Si todavía no hay configuración persistida
 // (ErrNotFound) mantiene el snapshot cargado del archivo y su configErr.
+// runtimeRefreshLoop mantiene la configuración fresca fuera del camino de
+// eventos; el consume encuentra el snapshot dentro de la ventana y no consulta.
+func (consumer *hunterConsumer) runtimeRefreshLoop(ctx context.Context) {
+	consumer.reloadRuntime(ctx, time.Now())
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			consumer.reloadRuntime(ctx, time.Now())
+		}
+	}
+}
+
 func (consumer *hunterConsumer) reloadRuntime(ctx context.Context, now time.Time) {
 	if consumer == nil || consumer.runtime == nil {
 		return

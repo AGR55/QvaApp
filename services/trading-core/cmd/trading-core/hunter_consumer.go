@@ -60,6 +60,15 @@ type hunterConsumer struct {
 	ingestQueue chan candidateIngest
 	ingestMu    sync.Mutex
 
+	excludedMu sync.RWMutex
+	excluded   map[string]struct{}
+	excludedAt time.Time
+
+	dailyMu    sync.Mutex
+	dailyValue decimal.Value
+	dailyAt    time.Time
+	dailyDay   int64
+
 	rejectedMu          sync.Mutex
 	rejected            map[string]time.Time
 	requirementsBlocked map[string]time.Time
@@ -283,7 +292,10 @@ func (consumer *hunterConsumer) run(ctx context.Context) {
 		consumer.logger.Warn("eventos reclamados devueltos a la cola", "count", reset)
 	}
 	consumer.refreshBalance(ctx)
+	consumer.refreshExclusions(ctx)
 	go consumer.runBalanceRefresher(ctx)
+	go consumer.runExclusionLoop(ctx)
+	go consumer.runtimeRefreshLoop(ctx)
 	if consumer.decisions != nil {
 		go consumer.decisions.run(ctx)
 	}
@@ -503,10 +515,8 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 		case task := <-consumer.applyQueue:
 			started := time.Now()
 			reason := ""
-			if consumer.exclusions != nil {
-				if excluded, err := consumer.exclusions.IsOfferExcluded(ctx, task.payload.OfferUUID); err == nil && excluded {
-					reason = "Oferta excluida por cancelación manual"
-				}
+			if consumer.isOfferExcluded(ctx, task.payload.OfferUUID) {
+				reason = "Oferta excluida por cancelación manual"
 			}
 			if reason == "" && consumer.offerRequirementsBlocked(task.payload.OfferUUID, time.Now()) {
 				reason = "Oferta bloqueada: requisitos de la contraparte no cumplidos"
@@ -749,12 +759,10 @@ func (consumer *hunterConsumer) consume(
 		_ = repository.Fail(ctx, event.EventID, event.Attempts, postgres.NowMS(), "configuración core no disponible")
 		return
 	}
-	if consumer.exclusions != nil {
-		if excluded, err := consumer.exclusions.IsOfferExcluded(ctx, payload.OfferUUID); err == nil && excluded {
-			consumer.persistBlockedEvent(ctx, repository, event, payload,
-				"Oferta excluida por cancelación manual", postgres.NowMS())
-			return
-		}
+	if consumer.isOfferExcluded(ctx, payload.OfferUUID) {
+		consumer.persistBlockedEvent(ctx, repository, event, payload,
+			"Oferta excluida por cancelación manual", postgres.NowMS())
+		return
 	}
 	if consumer.offerRequirementsBlocked(payload.OfferUUID, time.Now()) {
 		consumer.persistBlockedEvent(ctx, repository, event, payload,
@@ -1184,6 +1192,8 @@ func remaining(limit, used decimal.Value) decimal.Value {
 const (
 	controlCacheTTL       = time.Second
 	controlWorkerMaxAge   = 250 * time.Millisecond
+	exclusionCacheTTL     = time.Second
+	dailyCacheTTL         = time.Second
 	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
 )
@@ -1304,12 +1314,99 @@ func (consumer *hunterConsumer) guardAndUsage(
 	consumer.usageMu.Unlock()
 	guard, usage, err := consumer.operationRepo.GuardAndUsage(ctx, eventID, offerUUID, dailySinceMS)
 	if err == nil {
+		usage.DailyAppliedQusd = consumer.dailyApplied(ctx, dailySinceMS)
 		consumer.usageMu.Lock()
 		consumer.usageValue = usage
 		consumer.usageAt = now
 		consumer.usageMu.Unlock()
 	}
 	return guard, usage, err
+}
+
+// refreshExclusions relee la lista de ofertas excluidas; el bucle la mantiene
+// al día y el camino caliente solo consulta el mapa.
+func (consumer *hunterConsumer) refreshExclusions(ctx context.Context) {
+	if consumer == nil || consumer.exclusions == nil {
+		return
+	}
+	offers, err := consumer.exclusions.ExcludedOffers(ctx)
+	if err != nil {
+		if consumer.logger != nil {
+			consumer.logger.Warn("no se pudieron refrescar las ofertas excluidas", "error", err)
+		}
+		return
+	}
+	excluded := make(map[string]struct{}, len(offers))
+	for _, uuid := range offers {
+		excluded[uuid] = struct{}{}
+	}
+	consumer.excludedMu.Lock()
+	consumer.excluded = excluded
+	consumer.excludedAt = time.Now()
+	consumer.excludedMu.Unlock()
+}
+
+func (consumer *hunterConsumer) runExclusionLoop(ctx context.Context) {
+	ticker := time.NewTicker(exclusionCacheTTL)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			consumer.refreshExclusions(ctx)
+		}
+	}
+}
+
+// isOfferExcluded consulta la copia en memoria. Si está vencida la refresca
+// fuera del lock; una cancelación manual tarda como máximo exclusionCacheTTL.
+func (consumer *hunterConsumer) isOfferExcluded(ctx context.Context, uuid string) bool {
+	if consumer == nil || strings.TrimSpace(uuid) == "" {
+		return false
+	}
+	consumer.excludedMu.RLock()
+	at := consumer.excludedAt
+	_, found := consumer.excluded[uuid]
+	consumer.excludedMu.RUnlock()
+	if !at.IsZero() && time.Since(at) < exclusionCacheTTL {
+		return found
+	}
+	consumer.refreshExclusions(ctx)
+	consumer.excludedMu.RLock()
+	_, found = consumer.excluded[uuid]
+	consumer.excludedMu.RUnlock()
+	return found
+}
+
+// dailyApplied cachea el volumen confirmado del día. Cambia al confirmar una
+// operación; un segundo de desfase solo puede permitir un margen mínimo sobre
+// el límite diario.
+func (consumer *hunterConsumer) dailyApplied(ctx context.Context, sinceMS int64) decimal.Value {
+	now := time.Now()
+	consumer.dailyMu.Lock()
+	if consumer.dailyDay == sinceMS && !consumer.dailyAt.IsZero() && now.Sub(consumer.dailyAt) < dailyCacheTTL {
+		value := consumer.dailyValue
+		consumer.dailyMu.Unlock()
+		return value
+	}
+	consumer.dailyMu.Unlock()
+	value, err := consumer.operationRepo.DailyApplied(ctx, sinceMS)
+	if err != nil {
+		if consumer.logger != nil {
+			consumer.logger.Warn("no se pudo leer el volumen diario", "error", err)
+		}
+		consumer.dailyMu.Lock()
+		value = consumer.dailyValue
+		consumer.dailyMu.Unlock()
+		return value
+	}
+	consumer.dailyMu.Lock()
+	consumer.dailyValue = value
+	consumer.dailyAt = now
+	consumer.dailyDay = sinceMS
+	consumer.dailyMu.Unlock()
+	return value
 }
 
 func (consumer *hunterConsumer) invalidateUsage() {

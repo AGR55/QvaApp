@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/AGR55/QvaApp/services/shared/decimal"
 )
 
 func TestCanSkipRemoteReadSoloParaEventosFrescos(t *testing.T) {
@@ -77,5 +79,30 @@ func TestControlFlagsCacheYLecturaFresca(t *testing.T) {
 	paused, emergency, err := consumer.controlFlags(context.Background(), time.Minute)
 	if err != nil || !paused || emergency {
 		t.Fatalf("la copia cacheada debe usarse sin tocar la base: paused=%v emergency=%v err=%v", paused, emergency, err)
+	}
+}
+
+func TestIsOfferExcludedUsaLaCopiaEnMemoria(t *testing.T) {
+	consumer := &hunterConsumer{
+		excluded:   map[string]struct{}{"offer-1": {}},
+		excludedAt: time.Now(),
+	}
+	if !consumer.isOfferExcluded(context.Background(), "offer-1") {
+		t.Fatal("la oferta excluida debe detectarse sin tocar la base")
+	}
+	if consumer.isOfferExcluded(context.Background(), "offer-2") {
+		t.Fatal("una oferta no excluida no debe bloquearse")
+	}
+}
+
+func TestDailyAppliedUsaLaCopiaEnMemoria(t *testing.T) {
+	now := time.Now()
+	consumer := &hunterConsumer{
+		dailyValue: decimal.MustParse("123.45"),
+		dailyAt:    now,
+		dailyDay:   100,
+	}
+	if got := consumer.dailyApplied(context.Background(), 100); got.Cmp(decimal.MustParse("123.45")) != 0 {
+		t.Fatalf("volumen diario = %s", got.Compact())
 	}
 }
