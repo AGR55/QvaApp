@@ -4,8 +4,6 @@ import (
 	"context"
 	"testing"
 	"time"
-
-	"github.com/AGR55/QvaApp/services/shared/decimal"
 )
 
 func TestCanSkipRemoteReadSoloParaEventosFrescos(t *testing.T) {
@@ -92,17 +90,5 @@ func TestIsOfferExcludedUsaLaCopiaEnMemoria(t *testing.T) {
 	}
 	if consumer.isOfferExcluded(context.Background(), "offer-2") {
 		t.Fatal("una oferta no excluida no debe bloquearse")
-	}
-}
-
-func TestDailyAppliedUsaLaCopiaEnMemoria(t *testing.T) {
-	now := time.Now()
-	consumer := &hunterConsumer{
-		dailyValue: decimal.MustParse("123.45"),
-		dailyAt:    now,
-		dailyDay:   100,
-	}
-	if got := consumer.dailyApplied(context.Background(), 100); got.Cmp(decimal.MustParse("123.45")) != 0 {
-		t.Fatalf("volumen diario = %s", got.Compact())
 	}
 }

@@ -193,15 +193,22 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 	dailySinceMS int64,
 ) (OfferGuard, core.Usage, error) {
 	var guard OfferGuard
-	var exposureText, sellText string
+	var exposureText, dailyText, sellText string
 	var active int64
 	// El uso solo lee estados activos (pequeño). La guarda de la oferta usa el
-	// índice (offer_uuid, state), así no recorre el histórico de confirmadas.
+	// índice (offer_uuid, state), así no recorre el histórico de confirmadas. El
+	// volumen diario va en la misma consulta: separarlo añadía un viaje en cada
+	// oferta, porque suelen llegar con más de un segundo de diferencia.
 	err := repository.pool.QueryRow(ctx, `
 		WITH active AS (
 			SELECT qusd_amount, side
 			FROM shadow.core_operations
 			WHERE state IN ('reserved', 'submitted', 'uncertain')
+		),
+		daily AS (
+			SELECT COALESCE(SUM(qusd_amount::numeric), 0) AS total
+			FROM shadow.core_operations
+			WHERE state IN ('confirmed', 'reconciled') AND updated_at >= $3
 		)
 		SELECT
 			EXISTS (SELECT 1 FROM shadow.core_operations WHERE operation_id = $1),
@@ -216,10 +223,11 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 				  )
 			),
 			(SELECT COALESCE(SUM(qusd_amount::numeric), 0)::text FROM active),
+			(SELECT total FROM daily)::text,
 			(SELECT COUNT(*) FROM active),
 			(SELECT COALESCE(SUM(qusd_amount::numeric) FILTER (WHERE side = 'sell'), 0)::text FROM active)`,
-		eventID, offerUUID,
-	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &active, &sellText)
+		eventID, offerUUID, dailySinceMS,
+	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText)
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, err
 	}
@@ -227,32 +235,20 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, fmt.Errorf("exposición core inválida: %w", err)
 	}
+	daily, err := decimal.Parse(dailyText)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, fmt.Errorf("volumen diario core inválido: %w", err)
+	}
 	sell, err := decimal.Parse(sellText)
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, fmt.Errorf("exposición de venta inválida: %w", err)
 	}
 	return guard, core.Usage{
 		ConcurrentQusdExposure: exposure,
+		DailyAppliedQusd:       daily,
 		ActiveOperations:       decimal.FromInt(active),
 		SellQusdExposure:       sell,
 	}, nil
-}
-
-// DailyApplied devuelve el volumen confirmado del día. Se cachea en el
-// llamador para no pagar este agregado en cada decisión.
-func (repository *CoreOperationRepository) DailyApplied(ctx context.Context, sinceMS int64) (decimal.Value, error) {
-	var text string
-	if err := repository.pool.QueryRow(ctx, `
-		SELECT COALESCE(SUM(qusd_amount::numeric), 0)::text
-		FROM shadow.core_operations
-		WHERE state IN ('confirmed', 'reconciled') AND updated_at >= $1`, sinceMS).Scan(&text); err != nil {
-		return decimal.Zero(), err
-	}
-	value, err := decimal.Parse(text)
-	if err != nil {
-		return decimal.Zero(), fmt.Errorf("volumen diario core inválido: %w", err)
-	}
-	return value, nil
 }
 
 // DecisionExists indica si la auditoría de decisión ya está escrita.

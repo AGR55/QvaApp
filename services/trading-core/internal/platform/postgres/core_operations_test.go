@@ -505,6 +505,17 @@ func TestGuardAndUsageCombinaGuardaYUso(t *testing.T) {
 	if err := repository.CreateReserved(ctx, operation, "offer-combined", "sell"); err != nil {
 		t.Fatal(err)
 	}
+	confirmed := newCoreOperation(t, "op-daily", 150)
+	confirmed.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, confirmed, "offer-daily", "buy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.SubmitReserved(ctx, "op-daily", 200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.Transition(ctx, "op-daily", core.StateConfirmed, 300); err != nil {
+		t.Fatal(err)
+	}
 	guard, usage, err := repository.GuardAndUsage(ctx, "op-combined", "offer-combined", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -514,6 +525,9 @@ func TestGuardAndUsageCombinaGuardaYUso(t *testing.T) {
 	}
 	if usage.SellQusdExposure.Format(2) != "12.50" || usage.ActiveOperations.Format(0) != "1" {
 		t.Fatalf("uso = sell:%s activas:%s", usage.SellQusdExposure.Format(2), usage.ActiveOperations.Format(0))
+	}
+	if usage.DailyAppliedQusd.Format(2) != "12.50" {
+		t.Fatalf("volumen diario = %s", usage.DailyAppliedQusd.Format(2))
 	}
 	separate, err := repository.OfferGuard(ctx, "op-combined", "offer-combined")
 	if err != nil || separate != guard {
