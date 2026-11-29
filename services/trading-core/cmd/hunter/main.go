@@ -1034,19 +1034,21 @@ func (service *service) record(result *pollResult) {
 }
 
 func (service *service) enqueue(result *pollResult) {
-	if service.spool != nil {
-		if err := service.spool.Append(result); err != nil {
-			service.recordStreamError()
-			service.logger.Error("no se pudo asegurar el evento SSE en spool; se descarta antes de operar", "error", err)
-			return
-		}
-	}
+	// El camino directo no espera al journal ni al lote; ambos siguen siendo el
+	// respaldo si el core no lo acepta.
 	if service.fastEnabled && result.Candidates > 0 &&
 		(result.Source == "stream" || result.Source == "webhook") {
 		select {
 		case service.fastQueue <- result:
 		default:
 			service.fastErrors.Add(1)
+		}
+	}
+	if service.spool != nil {
+		if err := service.spool.Append(result); err != nil {
+			service.recordStreamError()
+			service.logger.Error("no se pudo asegurar el evento SSE en spool; se descarta antes de operar", "error", err)
+			return
 		}
 	}
 	select {

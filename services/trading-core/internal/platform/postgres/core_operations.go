@@ -195,13 +195,13 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 	var guard OfferGuard
 	var exposureText, dailyText, sellText string
 	var active int64
+	// El uso solo lee estados activos (pequeño). La guarda de la oferta usa el
+	// índice (offer_uuid, state), así no recorre el histórico de confirmadas.
 	err := repository.pool.QueryRow(ctx, `
 		WITH active AS (
-			SELECT o.offer_uuid, o.qusd_amount, o.side, o.state, l.state AS local_state
-			FROM shadow.core_operations o
-			LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
-			WHERE o.state IN ('reserved', 'submitted', 'uncertain')
-			   OR (o.state = 'confirmed' AND l.state IN ('applied', 'acknowledged', 'paid', 'uncertain'))
+			SELECT qusd_amount, side
+			FROM shadow.core_operations
+			WHERE state IN ('reserved', 'submitted', 'uncertain')
 		),
 		daily AS (
 			SELECT COALESCE(SUM(qusd_amount::numeric), 0) AS total
@@ -210,16 +210,21 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 		)
 		SELECT
 			EXISTS (SELECT 1 FROM shadow.core_operations WHERE operation_id = $1),
-			EXISTS (SELECT 1 FROM active WHERE offer_uuid = $2),
-			COALESCE(SUM(qusd_amount::numeric) FILTER (
-				WHERE state IN ('reserved', 'submitted', 'uncertain')
-			), 0)::text,
+			EXISTS (
+				SELECT 1
+				FROM shadow.core_operations o
+				LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
+				WHERE o.offer_uuid = $2
+				  AND (
+				    o.state IN ('reserved', 'submitted', 'uncertain')
+				    OR (o.state = 'confirmed' AND l.state IN ('applied', 'acknowledged', 'paid', 'uncertain'))
+				  )
+			),
+			(SELECT COALESCE(SUM(qusd_amount::numeric), 0)::text FROM active),
 			(SELECT total FROM daily)::text,
-			COUNT(*) FILTER (WHERE state IN ('reserved', 'submitted', 'uncertain')),
-			COALESCE(SUM(qusd_amount::numeric) FILTER (
-				WHERE state IN ('reserved', 'submitted', 'uncertain') AND side = 'sell'
-			), 0)::text
-		FROM active`, eventID, offerUUID, dailySinceMS,
+			(SELECT COUNT(*) FROM active),
+			(SELECT COALESCE(SUM(qusd_amount::numeric) FILTER (WHERE side = 'sell'), 0)::text FROM active)`,
+		eventID, offerUUID, dailySinceMS,
 	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText)
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, err
