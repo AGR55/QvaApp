@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/AGR55/QvaApp/services/shared/decimal"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/core"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
 )
 
@@ -53,6 +54,30 @@ func TestRefreshBalanceConservaElUltimoValorSiFallaLaLectura(t *testing.T) {
 	consumer.refreshBalance(context.Background())
 	if got := consumer.currentBalance(context.Background()); got.Cmp(decimal.MustParse("50")) != 0 {
 		t.Fatalf("un fallo no debe borrar el último saldo válido: %s", got.Compact())
+	}
+}
+
+func TestExecutionBalancesUsanElSaldoCacheado(t *testing.T) {
+	consumer := &hunterConsumer{
+		balanceValue: decimal.MustParse("83.32"),
+		balanceAt:    time.Now(),
+	}
+	usage := core.Usage{SellQusdExposure: decimal.MustParse("20")}
+
+	risk, execution := consumer.executionBalances("sell", usage)
+	if risk.Cmp(decimal.MustParse("83.32")) != 0 || execution.Cmp(decimal.MustParse("63.32")) != 0 {
+		t.Fatalf("venta: riesgo=%s ejecución=%s", risk.Compact(), execution.Compact())
+	}
+
+	risk, execution = consumer.executionBalances("buy", usage)
+	if risk.Sign() != 0 || execution.Cmp(decimal.MustParse("83.32")) != 0 {
+		t.Fatalf("compra: riesgo=%s ejecución=%s", risk.Compact(), execution.Compact())
+	}
+
+	usage.SellQusdExposure = decimal.MustParse("200")
+	_, execution = consumer.executionBalances("sell", usage)
+	if execution.Sign() != 0 {
+		t.Fatalf("la ejecución no puede quedar negativa: %s", execution.Compact())
 	}
 }
 

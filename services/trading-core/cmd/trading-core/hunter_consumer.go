@@ -780,22 +780,7 @@ func (consumer *hunterConsumer) consume(
 	nowMS := postgres.NowMS()
 	dayStart := nowMS - nowMS%86_400_000
 	guard, usage, guardErr := consumer.guardAndUsage(ctx, event.EventID, payload.OfferUUID, dayStart)
-	// El capital QUSD solo limita las ventas: la compra se decide con fiat. El
-	// saldo para la simulación/auditoría sí se conserva, usando el snapshot sin
-	// añadir la lectura en vivo al camino crítico de compra.
-	riskBalance := decimal.Zero()
-	executionBalance := decimal.Zero()
-	if payload.Side == "sell" {
-		riskBalance = consumer.currentBalance(ctx)
-		executionBalance = riskBalance.Sub(usage.SellQusdExposure)
-		if executionBalance.Sign() < 0 {
-			executionBalance = decimal.Zero()
-		}
-	} else if consumer.shadowRepo != nil {
-		if snapshot, err := consumer.shadowRepo.LatestQvapayBalance(ctx); err == nil {
-			executionBalance = snapshot
-		}
-	}
+	riskBalance, executionBalance := consumer.executionBalances(payload.Side, usage)
 	if guardErr != nil && consumer.logger != nil {
 		consumer.logger.Warn("no se pudo comprobar la guarda de la oferta",
 			"event_id", event.EventID, "error", guardErr)
@@ -1230,6 +1215,25 @@ func (consumer *hunterConsumer) currentBalance(_ context.Context) decimal.Value 
 	consumer.balanceMu.Lock()
 	defer consumer.balanceMu.Unlock()
 	return consumer.balanceValue
+}
+
+// executionBalances deriva del saldo vivo ya cacheado el saldo de riesgo y el
+// disponible para el ledger. Antes, las compras leían el último snapshot shadow
+// solo para la auditoría, añadiendo un viaje a la base antes de decidir. El
+// capital QUSD solo limita las ventas; en compras el riesgo es cero.
+func (consumer *hunterConsumer) executionBalances(
+	side string,
+	usage core.Usage,
+) (riskBalance, executionBalance decimal.Value) {
+	available := consumer.currentBalance(context.Background())
+	if side != "sell" {
+		return decimal.Zero(), available
+	}
+	free := available.Sub(usage.SellQusdExposure)
+	if free.Sign() < 0 {
+		free = decimal.Zero()
+	}
+	return available, free
 }
 
 // debitBalance descuenta localmente una venta confirmada hasta el próximo
