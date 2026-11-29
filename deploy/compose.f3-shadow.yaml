@@ -29,6 +29,7 @@ services:
     # Sin `ports`: la base de datos no se expone fuera de la red del proyecto.
     volumes:
       - qvaapply-f3-shadow-pgdata:/var/lib/postgresql/data
+      - qvaapply-f3-shadow-pg_socket:/var/run/postgresql
     networks:
       - shadow
     healthcheck:
@@ -57,12 +58,13 @@ services:
         condition: service_healthy
     environment:
       PORT: "8090"
-      DATABASE_URL: postgres://qvaapply:${F3_POSTGRES_PASSWORD:?F3_POSTGRES_PASSWORD requerida}@postgres:5432/qvaapply?sslmode=disable&pool_max_conns=10
+      DATABASE_URL: postgres://qvaapply:${F3_POSTGRES_PASSWORD:?F3_POSTGRES_PASSWORD requerida}@/qvaapply?host=/var/run/postgresql,postgres&sslmode=disable&pool_max_conns=10
       SHADOW_MODE: "true"
       SERVICE_NAME: trading-core-shadow
       CORE_CONFIG_FILE: /config/core-config.json
     volumes:
       - ${F3_CORE_CONFIG_FILE:-../data/core-config.json}:/config/core-config.json:ro
+      - qvaapply-f3-shadow-pg_socket:/var/run/postgresql:ro
     ports:
       # Solo loopback: no se publica en el firewall ni en Nginx.
       - "127.0.0.1:8090:8090"
@@ -95,7 +97,7 @@ services:
     env_file:
       - ${F3_HUNTER_ENV:-/dev/null}
     environment:
-      DATABASE_URL: postgres://qvaapply:${F3_POSTGRES_PASSWORD:?F3_POSTGRES_PASSWORD requerida}@postgres:5432/qvaapply?sslmode=disable&pool_max_conns=10
+      DATABASE_URL: postgres://qvaapply:${F3_POSTGRES_PASSWORD:?F3_POSTGRES_PASSWORD requerida}@/qvaapply?host=/var/run/postgresql,postgres&sslmode=disable&pool_max_conns=10
       HUNTER_CONFIG_FILE: /config/hunter-config.json
       HUNTER_SPOOL_DIR: /var/lib/hunter-spool
       HUNTER_POLL_MS: ${HUNTER_POLL_MS:-1000}
@@ -104,6 +106,7 @@ services:
     volumes:
       - ${F3_HUNTER_CONFIG_FILE:-../data/hunter-config.json}:/config/hunter-config.json:ro
       - ${F3_HUNTER_DATA_DIR:-../data}/spool:/var/lib/hunter-spool:rw
+      - qvaapply-f3-shadow-pg_socket:/var/run/postgresql:ro
     ports:
       - "127.0.0.1:8091:8091"
     networks:
@@ -371,3 +374,5 @@ networks:
 volumes:
   qvaapply-f3-shadow-pgdata:
     name: qvaapply-f3-shadow-pgdata
+  qvaapply-f3-shadow-pg_socket:
+    name: qvaapply-f3-shadow-pg_socket
