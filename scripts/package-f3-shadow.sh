@@ -51,8 +51,10 @@ required_paths=(
   services/db/migrations/0016_qvapay_transactions.sql
   services/db/migrations/0017_runtime_config.sql
   services/db/migrations/0018_service_delivery.sql
+  services/db/migrations/0019_core_operations_offer.sql
   services/db/audit-invariants.sqlite.sql
   parity/fixtures/replay/2026-11-12
+  deploy/f3-hunter-alerts.yml
   deploy/compose.f3-shadow.yaml
   scripts/deploy-f3-shadow.sh
   scripts/f3-shadow-replay.sh

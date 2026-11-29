@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -60,6 +61,10 @@ type config struct {
 	AppSecret   string
 	FeedToken   string
 	SpoolDir    string
+	// Camino directo al core: evita esperar a la persistencia + claim cuando
+	// el candidato llega por stream. La persistencia sigue siendo el respaldo.
+	CoreIngestURL     string
+	CoreIngestEnabled bool
 }
 
 type pollResult struct {
@@ -435,6 +440,11 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.CoreIngestURL != "" && cfg.CoreIngestEnabled {
+		service.fastEnabled = true
+		service.fastQueue = make(chan *pollResult, 512)
+		service.fastClient = &http.Client{Timeout: 250 * time.Millisecond}
+	}
 	service.exclusions = postgres.NewOfferExclusionRepository(pool)
 	service.refreshExclusions(ctx)
 	go service.exclusionLoop(ctx)
@@ -462,6 +472,10 @@ func run(logger *slog.Logger) error {
 	go service.loop(ctx)
 	go service.runtimeLoop(ctx)
 	go service.batchLoop(ctx)
+	if service.fastEnabled {
+		go service.fastLoop(ctx)
+		logger.Info("camino directo hunter → core habilitado", "url", cfg.CoreIngestURL)
+	}
 	go service.replaySpool(ctx)
 	service.startStream(ctx, logger)
 
@@ -481,15 +495,25 @@ func run(logger *slog.Logger) error {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		Port:        envOrDefault("PORT", defaultPort),
-		DatabaseURL: strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		BaseURL:     envOrDefault("QVAPAY_API_BASE_URL", "https://api.qvapay.com"),
-		ConfigFile:  envOrDefault("HUNTER_CONFIG_FILE", defaultConfig),
-		Token:       strings.TrimSpace(os.Getenv("QVA_TOKEN_CIPHERTEXT")),
-		AppID:       strings.TrimSpace(os.Getenv("QVA_APP_ID_CIPHERTEXT")),
-		AppSecret:   strings.TrimSpace(os.Getenv("QVA_APP_SECRET_CIPHERTEXT")),
-		FeedToken:   strings.TrimSpace(os.Getenv("HUNTER_FEED_TOKEN")),
-		SpoolDir:    envOrDefault("HUNTER_SPOOL_DIR", defaultSpoolDir),
+		Port:          envOrDefault("PORT", defaultPort),
+		DatabaseURL:   strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		BaseURL:       envOrDefault("QVAPAY_API_BASE_URL", "https://api.qvapay.com"),
+		ConfigFile:    envOrDefault("HUNTER_CONFIG_FILE", defaultConfig),
+		Token:         strings.TrimSpace(os.Getenv("QVA_TOKEN_CIPHERTEXT")),
+		AppID:         strings.TrimSpace(os.Getenv("QVA_APP_ID_CIPHERTEXT")),
+		AppSecret:     strings.TrimSpace(os.Getenv("QVA_APP_SECRET_CIPHERTEXT")),
+		FeedToken:     strings.TrimSpace(os.Getenv("HUNTER_FEED_TOKEN")),
+		SpoolDir:      envOrDefault("HUNTER_SPOOL_DIR", defaultSpoolDir),
+		CoreIngestURL: strings.TrimSpace(os.Getenv("CORE_INGEST_URL")),
+	}
+	if raw := strings.TrimSpace(os.Getenv("CORE_INGEST_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, errors.New("CORE_INGEST_ENABLED inválido")
+		}
+		cfg.CoreIngestEnabled = enabled
+	} else {
+		cfg.CoreIngestEnabled = cfg.CoreIngestURL != ""
 	}
 	if cfg.DatabaseURL == "" {
 		return config{}, errors.New("falta DATABASE_URL")
@@ -561,18 +585,28 @@ type service struct {
 	lastLatency atomic.Int64
 	lastPollAt  atomic.Int64
 
-	streamConnected    atomic.Bool
-	streamRaw          atomic.Uint64
-	streamEvents       atomic.Uint64
-	streamIgnored      atomic.Uint64
-	streamErrors       atomic.Uint64
-	streamConsecutive  atomic.Uint64
-	streamLastAt       atomic.Int64
-	streamLastLagMS    atomic.Int64
-	streamLastDecision atomic.Int64
-	streamLastEnqueue  atomic.Int64
-	streamQueue        chan *pollResult
-	persistBatches     atomic.Uint64
+	streamConnected           atomic.Bool
+	streamRaw                 atomic.Uint64
+	streamEvents              atomic.Uint64
+	streamIgnored             atomic.Uint64
+	streamErrors              atomic.Uint64
+	streamConsecutive         atomic.Uint64
+	streamReconnects          [9]atomic.Uint64
+	streamDurationBuckets     [8]atomic.Uint64
+	streamDurationCount       atomic.Uint64
+	streamDurationSumNS       atomic.Uint64
+	streamSubscriptionExpired atomic.Uint64
+	streamLastAt              atomic.Int64
+	streamLastLagMS           atomic.Int64
+	streamLastDecision        atomic.Int64
+	streamLastEnqueue         atomic.Int64
+	streamQueue               chan *pollResult
+	persistBatches            atomic.Uint64
+	fastQueue                 chan *pollResult
+	fastClient                *http.Client
+	fastEnabled               bool
+	fastIngest                atomic.Uint64
+	fastErrors                atomic.Uint64
 }
 
 func (service *service) startStream(ctx context.Context, logger *slog.Logger) {
@@ -618,10 +652,78 @@ func (service *service) handleStreamState(state qvapay.StreamState) {
 	if state.Connected {
 		service.streamConsecutive.Store(0)
 	}
-	if state.Error != "" {
-		service.streamErrors.Add(1)
-		service.streamConsecutive.Add(1)
-		service.logger.Warn("estado feed SSE", "phase", state.Phase, "error", state.Error)
+	if state.Phase != "backoff" {
+		return
+	}
+	cause := streamCauseLabel(state.Cause)
+	service.streamReconnects[streamCauseIndex(cause)].Add(1)
+	if state.ConnectionDuration > 0 {
+		service.recordStreamConnectionDuration(state.ConnectionDuration)
+	}
+	if state.Error == "" && cause == qvapay.StreamCauseEOF {
+		service.logger.Info("feed SSE cerrado por el servidor; reconexión normal", "cause", cause, "connection_duration_ms", state.ConnectionDuration.Milliseconds())
+		return
+	}
+	service.recordStreamError()
+	service.logger.Warn("estado feed SSE", "phase", state.Phase, "cause", cause, "connection_duration_ms", state.ConnectionDuration.Milliseconds(), "error", state.Error)
+}
+
+var streamReconnectCauses = [...]string{
+	qvapay.StreamCauseEOF,
+	qvapay.StreamCauseNetwork,
+	qvapay.StreamCauseTimeout,
+	qvapay.StreamCauseAuth,
+	qvapay.StreamCauseSubscription,
+	qvapay.StreamCauseHTTP4xx,
+	qvapay.StreamCauseHTTP5xx,
+	qvapay.StreamCauseProtocol,
+	qvapay.StreamCauseOther,
+}
+
+var streamConnectionDurationBounds = [...]time.Duration{
+	time.Second,
+	5 * time.Second,
+	15 * time.Second,
+	30 * time.Second,
+	60 * time.Second,
+	5 * time.Minute,
+	15 * time.Minute,
+	60 * time.Minute,
+}
+
+func streamCauseLabel(cause string) string {
+	for _, allowed := range streamReconnectCauses {
+		if cause == allowed {
+			return allowed
+		}
+	}
+	return qvapay.StreamCauseOther
+}
+
+func streamCauseIndex(cause string) int {
+	for index, allowed := range streamReconnectCauses {
+		if cause == allowed {
+			return index
+		}
+	}
+	return len(streamReconnectCauses) - 1
+}
+
+func (service *service) recordStreamError() {
+	service.streamErrors.Add(1)
+	service.streamConsecutive.Add(1)
+}
+
+func (service *service) recordStreamConnectionDuration(duration time.Duration) {
+	if duration < 0 {
+		return
+	}
+	service.streamDurationCount.Add(1)
+	service.streamDurationSumNS.Add(uint64(duration.Nanoseconds()))
+	for index, bound := range streamConnectionDurationBounds {
+		if duration <= bound {
+			service.streamDurationBuckets[index].Add(1)
+		}
 	}
 }
 
@@ -682,7 +784,8 @@ func (service *service) handleStreamEvent(event qvapay.StreamEvent) {
 		// Handshake del stream: no es una oferta ni un error.
 		return
 	case "subscription_expired":
-		service.streamErrors.Add(1)
+		service.streamSubscriptionExpired.Add(1)
+		service.recordStreamError()
 		service.logger.Error("suscripción del feed P2P vencida", "detail", string(event.Data))
 		return
 	}
@@ -691,13 +794,13 @@ func (service *service) handleStreamEvent(event qvapay.StreamEvent) {
 		SentAt string          `json:"sent_at"`
 	}
 	if err := json.Unmarshal(event.Data, &payload); err != nil || len(payload.Data) == 0 {
-		service.streamErrors.Add(1)
+		service.recordStreamError()
 		service.logger.Warn("evento SSE sin data válida", "event", event.Event)
 		return
 	}
 	var offer qvapay.Offer
 	if err := json.Unmarshal(payload.Data, &offer); err != nil {
-		service.streamErrors.Add(1)
+		service.recordStreamError()
 		service.logger.Warn("oferta SSE inválida", "event", event.Event, "error", err)
 		return
 	}
@@ -736,7 +839,7 @@ func (service *service) handleOffer(eventName string, offer qvapay.Offer, sentAt
 	}
 	averages, err := service.source.Averages(ctx)
 	if err != nil {
-		service.streamErrors.Add(1)
+		service.recordStreamError()
 		service.logger.Warn("promedios SSE no disponibles", "error", err)
 		return
 	}
@@ -933,9 +1036,17 @@ func (service *service) record(result *pollResult) {
 func (service *service) enqueue(result *pollResult) {
 	if service.spool != nil {
 		if err := service.spool.Append(result); err != nil {
-			service.streamErrors.Add(1)
+			service.recordStreamError()
 			service.logger.Error("no se pudo asegurar el evento SSE en spool; se descarta antes de operar", "error", err)
 			return
+		}
+	}
+	if service.fastEnabled && result.Candidates > 0 &&
+		(result.Source == "stream" || result.Source == "webhook") {
+		select {
+		case service.fastQueue <- result:
+		default:
+			service.fastErrors.Add(1)
 		}
 	}
 	select {
@@ -945,7 +1056,7 @@ func (service *service) enqueue(result *pollResult) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := service.persist(ctx, result); err != nil {
-			service.streamErrors.Add(1)
+			service.recordStreamError()
 			service.logger.Warn("persistir evento SSE falló", "error", err)
 			if service.runCtx != nil {
 				select {
@@ -982,7 +1093,7 @@ func (service *service) batchLoop(ctx context.Context) {
 		err := service.persistBatch(flushCtx, batch)
 		cancel()
 		if err != nil {
-			service.streamErrors.Add(1)
+			service.recordStreamError()
 			service.logger.Warn("persistir lote SSE falló", "eventos", len(batch), "error", err)
 			retryAfter = time.Now().Add(retryDelay)
 			retryDelay *= 2
@@ -1035,6 +1146,75 @@ func (service *service) replaySpool(ctx context.Context) {
 		case service.streamQueue <- result:
 		case <-ctx.Done():
 			return
+		}
+	}
+}
+
+// candidateEventID deriva un idempotente estable para el candidato. Incluye el
+// minuto de observación para reevaluar sin duplicar cada sondeo.
+func candidateEventID(evaluation hunter.Evaluation, polledAt int64) string {
+	fingerprint := strings.Join([]string{
+		evaluation.OfferUUID, evaluation.Decision, evaluation.Rate.Format(8),
+		evaluation.Amount.Format(8), evaluation.Receive.Format(8),
+		evaluation.Available.Format(8), evaluation.OrderMin.Format(8), evaluation.OrderMax.Format(8),
+		strconv.FormatInt(polledAt/60, 10),
+	}, "|")
+	sum := sha256.Sum256([]byte(fingerprint))
+	return "hunter-" + hex.EncodeToString(sum[:16])
+}
+
+// fastLoop envía candidatos al core por HTTP. Es best-effort: el lote y la
+// persistencia normal siguen ejecutándose, así que un fallo no pierde el
+// candidato, solo lo devuelve al camino lento.
+func (service *service) fastLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case result := <-service.fastQueue:
+			service.sendFastCandidates(ctx, result)
+		}
+	}
+}
+
+func (service *service) sendFastCandidates(ctx context.Context, result *pollResult) {
+	for _, evaluation := range result.Evaluations {
+		if evaluation.Decision != "auto_buy" && evaluation.Decision != "manual_sell" {
+			continue
+		}
+		evaluation.EventID = candidateEventID(evaluation, result.PolledAt)
+		evaluation.Source = result.Source
+		body, err := json.Marshal(evaluation)
+		if err != nil {
+			service.fastErrors.Add(1)
+			continue
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		request, err := http.NewRequestWithContext(requestCtx, http.MethodPost,
+			service.cfg.CoreIngestURL, bytes.NewReader(body))
+		if err == nil {
+			request.Header.Set("Content-Type", "application/json")
+			if service.cfg.FeedToken != "" {
+				request.Header.Set("X-Hunter-Feed-Token", service.cfg.FeedToken)
+			}
+			response, doErr := service.fastClient.Do(request)
+			if doErr == nil {
+				_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 512))
+				response.Body.Close()
+				if response.StatusCode >= 200 && response.StatusCode < 300 {
+					service.fastIngest.Add(1)
+					cancel()
+					continue
+				}
+				err = fmt.Errorf("core respondió %d", response.StatusCode)
+			} else {
+				err = doErr
+			}
+		}
+		cancel()
+		service.fastErrors.Add(1)
+		if service.logger != nil {
+			service.logger.Debug("camino directo al core falló; se usa el lote", "error", err)
 		}
 	}
 }
@@ -1103,18 +1283,12 @@ func (service *service) persistBatch(ctx context.Context, results []*pollResult)
 			if evaluation.Decision != "auto_buy" && evaluation.Decision != "manual_sell" {
 				continue
 			}
+			eventID := candidateEventID(evaluation, result.PolledAt)
+			evaluation.EventID = eventID
 			payload, err := json.Marshal(evaluation)
 			if err != nil {
 				return err
 			}
-			fingerprint := strings.Join([]string{
-				evaluation.OfferUUID, evaluation.Decision, evaluation.Rate.Format(8),
-				evaluation.Amount.Format(8), evaluation.Receive.Format(8),
-				evaluation.Available.Format(8), evaluation.OrderMin.Format(8), evaluation.OrderMax.Format(8),
-				strconv.FormatInt(result.PolledAt/60, 10), // reevalúa cada minuto sin duplicar cada poll.
-			}, "|")
-			sum := sha256.Sum256([]byte(fingerprint))
-			eventID := "hunter-" + hex.EncodeToString(sum[:16])
 			eventQueryIndexes[batch.Len()] = struct{}{}
 			batch.Queue(`
 				INSERT INTO shadow.hunter_events
@@ -1241,6 +1415,8 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP hunter_offers_total Ofertas leídas.\n# TYPE hunter_offers_total counter\nhunter_offers_total %d\n", service.offers.Load())
 	fmt.Fprintf(w, "# HELP hunter_candidates_total Candidatos auto_buy/manual_sell.\n# TYPE hunter_candidates_total counter\nhunter_candidates_total %d\n", service.candidates.Load())
 	fmt.Fprintf(w, "# HELP hunter_events_total Eventos candidate encolados para core.\n# TYPE hunter_events_total counter\nhunter_events_total %d\n", service.events.Load())
+	fmt.Fprintf(w, "# HELP hunter_fast_ingest_total Candidatos enviados al core por el camino directo.\n# TYPE hunter_fast_ingest_total counter\nhunter_fast_ingest_total %d\n", service.fastIngest.Load())
+	fmt.Fprintf(w, "# HELP hunter_fast_ingest_errors_total Fallos del camino directo al core.\n# TYPE hunter_fast_ingest_errors_total counter\nhunter_fast_ingest_errors_total %d\n", service.fastErrors.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_connected Feed SSE conectado (1/0).\n# TYPE hunter_stream_connected gauge\nhunter_stream_connected %d\n", boolInt(service.streamConnected.Load()))
 	fmt.Fprintf(w, "# HELP hunter_stream_raw_events_total Eventos SSE recibidos (incluye init).\n# TYPE hunter_stream_raw_events_total counter\nhunter_stream_raw_events_total %d\n", service.streamRaw.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_events_total Eventos SSE oportunidad recibidos.\n# TYPE hunter_stream_events_total counter\nhunter_stream_events_total %d\n", service.streamEvents.Load())
@@ -1248,8 +1424,22 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP hunter_excluded_offers Ofertas excluidas por cancelación manual.\n# TYPE hunter_excluded_offers gauge\nhunter_excluded_offers %d\n", service.excludedCount())
 	fmt.Fprintf(w, "# HELP hunter_stream_queue_depth Eventos SSE pendientes de persistir.\n# TYPE hunter_stream_queue_depth gauge\nhunter_stream_queue_depth %d\n", len(service.streamQueue))
 	fmt.Fprintf(w, "# HELP hunter_batches_total Lotes de persistencia confirmados.\n# TYPE hunter_batches_total counter\nhunter_batches_total %d\n", service.persistBatches.Load())
-	fmt.Fprintf(w, "# HELP hunter_stream_errors_total Errores SSE acumulados.\n# TYPE hunter_stream_errors_total counter\nhunter_stream_errors_total %d\n", service.streamErrors.Load())
+	fmt.Fprintf(w, "# HELP hunter_stream_errors_total Fallos SSE y de procesamiento; cierres EOF normales excluidos.\n# TYPE hunter_stream_errors_total counter\nhunter_stream_errors_total %d\n", service.streamErrors.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_consecutive_errors Errores SSE desde la última conexión.\n# TYPE hunter_stream_consecutive_errors gauge\nhunter_stream_consecutive_errors %d\n", service.streamConsecutive.Load())
+	fmt.Fprintln(w, "# HELP hunter_stream_reconnects_total Intentos de reconexión del feed SSE por causa acotada.")
+	fmt.Fprintln(w, "# TYPE hunter_stream_reconnects_total counter")
+	for index, cause := range streamReconnectCauses {
+		fmt.Fprintf(w, "hunter_stream_reconnects_total{cause=\"%s\"} %d\n", cause, service.streamReconnects[index].Load())
+	}
+	fmt.Fprintf(w, "# HELP hunter_stream_subscription_expired_total Eventos de suscripción SSE vencida recibidos.\n# TYPE hunter_stream_subscription_expired_total counter\nhunter_stream_subscription_expired_total %d\n", service.streamSubscriptionExpired.Load())
+	fmt.Fprintln(w, "# HELP hunter_stream_connection_duration_seconds Duración de las conexiones SSE completadas.")
+	fmt.Fprintln(w, "# TYPE hunter_stream_connection_duration_seconds histogram")
+	for index, bound := range streamConnectionDurationBounds {
+		fmt.Fprintf(w, "hunter_stream_connection_duration_seconds_bucket{le=\"%g\"} %d\n", bound.Seconds(), service.streamDurationBuckets[index].Load())
+	}
+	fmt.Fprintf(w, "hunter_stream_connection_duration_seconds_bucket{le=\"+Inf\"} %d\n", service.streamDurationCount.Load())
+	fmt.Fprintf(w, "hunter_stream_connection_duration_seconds_sum %g\n", float64(service.streamDurationSumNS.Load())/float64(time.Second))
+	fmt.Fprintf(w, "hunter_stream_connection_duration_seconds_count %d\n", service.streamDurationCount.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_last_event_timestamp_seconds Último evento SSE (Unix).\n# TYPE hunter_stream_last_event_timestamp_seconds gauge\nhunter_stream_last_event_timestamp_seconds %d\n", service.streamLastAt.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_last_lag_ms Delivery lag del último evento SSE.\n# TYPE hunter_stream_last_lag_ms gauge\nhunter_stream_last_lag_ms %d\n", service.streamLastLagMS.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_last_decision_us Decisión local del último evento SSE (µs).\n# TYPE hunter_stream_last_decision_us gauge\nhunter_stream_last_decision_us %d\n", service.streamLastDecision.Load())

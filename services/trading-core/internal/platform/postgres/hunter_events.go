@@ -114,6 +114,66 @@ func (repository *HunterEventRepository) Fail(
 	return err
 }
 
+// ClaimOrInsert reclama un candidato que llega por el camino directo. Si el
+// evento no existe lo inserta ya reclamado; si existe pendiente o fallido lo
+// reclama; si ya está reclamado o procesado devuelve false para no duplicar.
+func (repository *HunterEventRepository) ClaimOrInsert(
+	ctx context.Context,
+	event HunterEvent,
+	offerUUID, coin, side, decision, rate, worker string,
+	nowMS int64,
+) (bool, error) {
+	tag, err := repository.pool.Exec(ctx, `
+		INSERT INTO shadow.hunter_events
+			(event_id, offer_uuid, coin, side, decision, rate, payload_json,
+			 state, available_at, created_at, claimed_by, claimed_at, attempts)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'claimed', $8, $8, $9, $8, 1)
+		ON CONFLICT (event_id) DO NOTHING`,
+		event.EventID, offerUUID, coin, side, decision, rate, event.PayloadJSON,
+		nowMS, worker,
+	)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 1 {
+		return true, nil
+	}
+	tag, err = repository.pool.Exec(ctx, `
+		UPDATE shadow.hunter_events
+		SET state = 'claimed', claimed_by = $2, claimed_at = $3,
+		    attempts = attempts + 1
+		WHERE event_id = $1 AND state IN ('pending', 'failed')`,
+		event.EventID, worker, nowMS)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// MarkProcessed cierra un evento reclamado cuya decisión ya existía. Se usa al
+// recuperar un reintento para no dejarlo en failed para siempre.
+func (repository *HunterEventRepository) MarkProcessed(ctx context.Context, eventID string, nowMS int64) error {
+	_, err := repository.pool.Exec(ctx, `
+		UPDATE shadow.hunter_events
+		SET state = 'processed', processed_at = $2, last_error = NULL
+		WHERE event_id = $1 AND state = 'claimed'`, eventID, nowMS)
+	return err
+}
+
+// ResetClaimed devuelve a la cola los eventos que quedaron reclamados por un
+// proceso que murió antes de cerrarlos. Se ejecuta al arrancar.
+func (repository *HunterEventRepository) ResetClaimed(ctx context.Context, nowMS int64) (int64, error) {
+	tag, err := repository.pool.Exec(ctx, `
+		UPDATE shadow.hunter_events
+		SET state = 'failed', claimed_by = NULL, claimed_at = NULL,
+		    available_at = $1, last_error = 'reinicio con evento reclamado'
+		WHERE state = 'claimed'`, nowMS)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // Pending cuenta eventos pendientes o reintentables.
 func (repository *HunterEventRepository) Pending(ctx context.Context) (int64, error) {
 	var count int64

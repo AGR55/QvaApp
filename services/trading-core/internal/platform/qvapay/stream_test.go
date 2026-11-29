@@ -2,13 +2,21 @@ package qvapay
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 )
+
+type streamRoundTripper func(*http.Request) (*http.Response, error)
+
+func (roundTrip streamRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return roundTrip(request)
+}
 
 func TestStreamReceivesEvents(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +82,103 @@ func TestStreamRejectsUnauthorized(t *testing.T) {
 	err := stream.Run(ctx, StreamCredentials{AppID: "app", AppSecret: "secret"}, nil, nil)
 	if err == nil {
 		t.Fatal("se esperaba error")
+	}
+}
+
+func TestStreamClassifiesCleanEOFAsNormalReconnect(t *testing.T) {
+	stream := NewStream()
+	stream.HTTP = &http.Client{Transport: streamRoundTripper(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(": keepalive\n\n")),
+			Request:    request,
+		}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	states := make(chan StreamState, 4)
+	err := stream.Run(ctx, StreamCredentials{AppID: "app", AppSecret: "secret"}, nil, func(state StreamState) {
+		states <- state
+		if state.Phase == "backoff" {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v; se esperaba cancelación", err)
+	}
+
+	var cleanClose *StreamState
+	for len(states) > 0 {
+		state := <-states
+		if state.Phase == "backoff" && state.Cause == StreamCauseEOF {
+			copy := state
+			cleanClose = &copy
+			break
+		}
+	}
+	if cleanClose == nil {
+		t.Fatal("no se notificó el cierre SSE limpio")
+	}
+	if cleanClose.Error != "" || cleanClose.ConnectionDuration <= 0 {
+		t.Fatalf("cierre limpio mal clasificado: %+v", *cleanClose)
+	}
+}
+
+func TestStreamClassifiesUnauthorizedReconnect(t *testing.T) {
+	stream := NewStream()
+	stream.HTTP = &http.Client{Transport: streamRoundTripper(func(request *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusUnauthorized,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("unauthorized")),
+			Request:    request,
+		}, nil
+	})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	states := make(chan StreamState, 4)
+	err := stream.Run(ctx, StreamCredentials{AppID: "app", AppSecret: "secret"}, nil, func(state StreamState) {
+		states <- state
+		if state.Phase == "backoff" {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run error = %v; se esperaba cancelación", err)
+	}
+	state := <-states
+	for state.Phase != "backoff" {
+		state = <-states
+	}
+	if state.Cause != StreamCauseAuth || state.Error == "" {
+		t.Fatalf("401 mal clasificado: %+v", state)
+	}
+}
+
+func TestStreamExitCauseUsesBoundedCategories(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		connected bool
+		want      string
+	}{
+		{name: "clean EOF", connected: true, want: StreamCauseEOF},
+		{name: "unknown nil exit", want: StreamCauseOther},
+		{name: "authentication", err: &streamHTTPError{status: http.StatusForbidden}, want: StreamCauseAuth},
+		{name: "subscription", err: &streamHTTPError{status: http.StatusPaymentRequired}, want: StreamCauseSubscription},
+		{name: "other client response", err: &streamHTTPError{status: http.StatusTooManyRequests}, want: StreamCauseHTTP4xx},
+		{name: "server response", err: &streamHTTPError{status: http.StatusBadGateway}, want: StreamCauseHTTP5xx},
+		{name: "timeout", err: context.DeadlineExceeded, want: StreamCauseTimeout},
+		{name: "protocol", err: errors.New("evento SSE con JSON inválido"), want: StreamCauseProtocol},
+		{name: "network", err: errors.New("connection reset"), want: StreamCauseNetwork},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := streamExitCause(test.err, test.connected); got != test.want {
+				t.Fatalf("causa = %q; se esperaba %q", got, test.want)
+			}
+		})
 	}
 }
 

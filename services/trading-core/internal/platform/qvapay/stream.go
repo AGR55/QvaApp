@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -35,9 +36,32 @@ type StreamEvent struct {
 
 // StreamState es el estado de la conexión para métricas.
 type StreamState struct {
-	Connected bool
-	Phase     string
-	Error     string
+	Connected          bool
+	Phase              string
+	Cause              string
+	ConnectionDuration time.Duration
+	Error              string
+}
+
+const (
+	StreamCauseEOF          = "eof"
+	StreamCauseNetwork      = "network"
+	StreamCauseTimeout      = "timeout"
+	StreamCauseAuth         = "auth"
+	StreamCauseSubscription = "subscription"
+	StreamCauseHTTP4xx      = "http_4xx"
+	StreamCauseHTTP5xx      = "http_5xx"
+	StreamCauseProtocol     = "protocol"
+	StreamCauseOther        = "other"
+)
+
+type streamHTTPError struct {
+	status int
+	body   string
+}
+
+func (err *streamHTTPError) Error() string {
+	return fmt.Sprintf("SSE QvaPay respondió %d: %s", err.status, err.body)
 }
 
 // Stream mantiene la conexión SSE con reconexión y backoff.
@@ -84,27 +108,33 @@ func (stream *Stream) Run(
 		// 1 s. Hay que reiniciar el backoff tras una conexión válida; de lo
 		// contrario cada corte normal acumularía esperas hasta 60 s.
 		connected := false
-		state := func(state StreamState) {
+		connectedAt := time.Time{}
+		stateCallback := func(state StreamState) {
 			if state.Connected {
 				connected = true
+				connectedAt = time.Now()
 			}
 			if onState != nil {
 				onState(state)
 			}
 		}
-		err := stream.runOnce(ctx, credentials, onEvent, state)
+		err := stream.runOnce(ctx, credentials, onEvent, stateCallback)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if connected {
 			backoff = streamBackoff
 		}
-		message := "conexión SSE interrumpida"
+		cause := streamExitCause(err, connected)
+		backoffState := StreamState{Phase: "backoff", Cause: cause}
+		if connected {
+			backoffState.ConnectionDuration = time.Since(connectedAt)
+		}
 		if err != nil {
-			message = safeStreamError(err)
+			backoffState.Error = safeStreamError(err)
 		}
 		if onState != nil {
-			onState(StreamState{Phase: "backoff", Error: message})
+			onState(backoffState)
 		}
 		select {
 		case <-ctx.Done():
@@ -148,7 +178,7 @@ func (stream *Stream) runOnce(
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 512))
-		return fmt.Errorf("SSE QvaPay respondió %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
+		return &streamHTTPError{status: response.StatusCode, body: strings.TrimSpace(string(body))}
 	}
 	if onState != nil {
 		onState(StreamState{Connected: true, Phase: "connected"})
@@ -201,6 +231,36 @@ func (stream *Stream) runOnce(
 		return err
 	}
 	return flush()
+}
+
+func streamExitCause(err error, connected bool) string {
+	if err == nil && connected {
+		return StreamCauseEOF
+	}
+	if err == nil {
+		return StreamCauseOther
+	}
+	var httpErr *streamHTTPError
+	if errors.As(err, &httpErr) {
+		switch {
+		case httpErr.status == http.StatusUnauthorized || httpErr.status == http.StatusForbidden:
+			return StreamCauseAuth
+		case httpErr.status == http.StatusPaymentRequired:
+			return StreamCauseSubscription
+		case httpErr.status >= 400 && httpErr.status < 500:
+			return StreamCauseHTTP4xx
+		case httpErr.status >= 500:
+			return StreamCauseHTTP5xx
+		}
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) && networkErr.Timeout() {
+		return StreamCauseTimeout
+	}
+	if strings.Contains(err.Error(), "evento SSE") {
+		return StreamCauseProtocol
+	}
+	return StreamCauseNetwork
 }
 
 func parseSSEBlock(block string) (string, []byte, int) {

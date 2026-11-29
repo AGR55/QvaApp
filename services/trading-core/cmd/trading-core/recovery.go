@@ -18,12 +18,13 @@ func (consumer *hunterConsumer) recoverStaleOperations(ctx context.Context) {
 	}
 	rows, err := consumer.pool.Query(ctx, `
 		SELECT o.operation_id, o.state, o.qusd_amount, o.fiat_amount, o.updated_at,
-		       d.offer_uuid, d.coin, d.side, d.hunter_decision, d.rate, d.created_at,
+		       o.offer_uuid, COALESCE(d.coin, ''), o.side, COALESCE(d.hunter_decision, ''),
+		       COALESCE(d.rate, ''), COALESCE(d.created_at, 0),
 		       COALESCE(e.payload_json, '')
 		FROM shadow.core_operations o
-		JOIN shadow.core_decisions d ON d.event_id = o.operation_id
+		LEFT JOIN shadow.core_decisions d ON d.event_id = o.operation_id
 		LEFT JOIN shadow.hunter_events e ON e.event_id = o.operation_id
-		WHERE o.state IN ('reserved', 'submitted')
+		WHERE o.state IN ('reserved', 'submitted') AND o.offer_uuid <> ''
 		ORDER BY o.updated_at ASC
 		LIMIT 100`)
 	if err != nil {

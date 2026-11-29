@@ -116,6 +116,8 @@ type Evaluation struct {
 	Source string
 	// ReceivedAt es cuándo el hunter recibió la oferta (epoch ms).
 	ReceivedAt int64
+	// EventID es el identificador idempotente del candidato.
+	EventID string
 }
 
 func offerObservedAt(value string) int64 {
@@ -148,6 +150,7 @@ func (e Evaluation) MarshalJSON() ([]byte, error) {
 		ObservedAt       int64  `json:"observedAt"`
 		Source           string `json:"source,omitempty"`
 		ReceivedAt       int64  `json:"receivedAt,omitempty"`
+		EventID          string `json:"eventId,omitempty"`
 	}{
 		OfferUUID: e.OfferUUID, Coin: e.Coin, Side: e.Side,
 		Amount: e.Amount.Format(8), Receive: e.Receive.Format(8),
@@ -160,6 +163,7 @@ func (e Evaluation) MarshalJSON() ([]byte, error) {
 		ObservedAt:       e.ObservedAt,
 		Source:           e.Source,
 		ReceivedAt:       e.ReceivedAt,
+		EventID:          e.EventID,
 	})
 }
 

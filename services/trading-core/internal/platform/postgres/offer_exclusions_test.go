@@ -2,13 +2,32 @@ package postgres_test
 
 import (
 	"context"
+	"os"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 )
 
+// shadowOnlySetup abre la base de pruebas sin tocar tablas del esquema core,
+// que no existen en el despliegue shadow.
+func shadowOnlySetup(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	dsn := os.Getenv("TEST_POSTGRES_URL")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_URL no configurado")
+	}
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
 func TestBackfillCancelledExcluyeOperacionesCanceladas(t *testing.T) {
-	pool := setup(t)
+	pool := shadowOnlySetup(t)
 	ctx := context.Background()
 	offer := "cancelled-backfill-test"
 	if _, err := pool.Exec(ctx, `

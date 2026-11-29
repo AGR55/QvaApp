@@ -122,15 +122,15 @@ func (reconciler *operationReconciler) runOnce(ctx context.Context) {
 	}
 	staleBefore := reconciler.timestamp() - 30_000
 	rows, err := reconciler.pool.Query(ctx, `
-		SELECT o.operation_id, d.offer_uuid, COALESCE(o.order_uuid, ''), o.state
+		SELECT o.operation_id, o.offer_uuid, COALESCE(o.order_uuid, ''), o.state
 		FROM shadow.core_operations o
-		JOIN shadow.core_decisions d ON d.event_id = o.operation_id
-		WHERE o.state = 'uncertain'
+		WHERE o.offer_uuid <> ''
+		  AND (o.state = 'uncertain'
 		   OR (o.state = 'confirmed' AND o.updated_at < $1
 		       AND EXISTS (
 		         SELECT 1 FROM shadow.local_operations l
-		         WHERE l.uuid = d.offer_uuid AND l.state IN ('applied', 'paid')
-		       ))
+		         WHERE l.uuid = o.offer_uuid AND l.state IN ('applied', 'paid')
+		       )))
 		ORDER BY o.updated_at ASC LIMIT 200`, staleBefore)
 	if err != nil {
 		return

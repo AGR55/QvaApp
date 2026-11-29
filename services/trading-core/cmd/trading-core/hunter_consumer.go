@@ -51,10 +51,14 @@ type hunterConsumer struct {
 	exclusions     *postgres.OfferExclusionRepository
 	notifier       *operationNotifier
 	notifications  *notificationDispatcher
+	decisions      *decisionWriter
 	applyQueue     chan executionTask
 	chat           operationChat
 	identityMu     sync.Mutex
 	ownerUUID      string
+
+	ingestQueue chan candidateIngest
+	ingestMu    sync.Mutex
 
 	rejectedMu          sync.Mutex
 	rejected            map[string]time.Time
@@ -102,6 +106,8 @@ type hunterPayload struct {
 	Source           string `json:"source,omitempty"`
 	// ReceivedAt es cuándo el hunter recibió la oferta del feed (epoch ms).
 	ReceivedAt int64 `json:"receivedAt,omitempty"`
+	// EventID lo asigna el hunter para el camino directo sin BD.
+	EventID string `json:"eventId,omitempty"`
 }
 
 func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer {
@@ -121,11 +127,13 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 		localOps:      postgres.NewLocalOperationRepository(pool),
 	}
 	consumer.applyQueue = make(chan executionTask, 1024)
+	consumer.ingestQueue = make(chan candidateIngest, 512)
 	consumer.rejected = map[string]time.Time{}
 	consumer.requirementsBlocked = map[string]time.Time{}
 	consumer.trader = buildAutoTrader(logger)
 	consumer.notifier = newOperationNotifier()
 	consumer.notifications = newNotificationDispatcher(consumer.notifier, logger)
+	consumer.decisions = newDecisionWriter(logger)
 	consumer.exclusions = postgres.NewOfferExclusionRepository(pool)
 	if consumer.trader != nil {
 		// El mensaje al chat P2P no debe retrasar el aviso al administrador ni
@@ -269,8 +277,17 @@ func buildAutoTrader(logger *slog.Logger) *autoTrader {
 
 func (consumer *hunterConsumer) run(ctx context.Context) {
 	repository := postgres.NewHunterEventRepository(consumer.pool)
+	if reset, err := repository.ResetClaimed(ctx, postgres.NowMS()); err != nil {
+		consumer.logger.Warn("no se pudieron liberar eventos reclamados", "error", err)
+	} else if reset > 0 {
+		consumer.logger.Warn("eventos reclamados devueltos a la cola", "count", reset)
+	}
 	consumer.refreshBalance(ctx)
 	go consumer.runBalanceRefresher(ctx)
+	if consumer.decisions != nil {
+		go consumer.decisions.run(ctx)
+	}
+	go consumer.runIngest(ctx)
 	if consumer.notifications != nil {
 		go consumer.notifications.Run(ctx)
 	}
@@ -711,6 +728,11 @@ func (consumer *hunterConsumer) consume(
 	repository *postgres.HunterEventRepository,
 	event postgres.HunterEvent,
 ) {
+	// El carril directo y el bucle de la cola comparten esta sección crítica:
+	// así la guarda de oferta activa y la creación de la operación no se
+	// intercalan entre dos eventos de la misma oferta.
+	consumer.ingestMu.Lock()
+	defer consumer.ingestMu.Unlock()
 	payload, err := parseHunterPayload(event.PayloadJSON)
 	if err != nil {
 		consumer.failed.Add(1)
@@ -765,7 +787,30 @@ func (consumer *hunterConsumer) consume(
 			executionBalance = snapshot
 		}
 	}
-	if active, activeErr := consumer.operationRepo.ActiveForOffer(ctx, payload.OfferUUID); activeErr == nil && active {
+	guard, guardErr := consumer.operationRepo.OfferGuard(ctx, event.EventID, payload.OfferUUID)
+	if guardErr != nil && consumer.logger != nil {
+		consumer.logger.Warn("no se pudo comprobar la guarda de la oferta",
+			"event_id", event.EventID, "error", guardErr)
+	}
+	if guardErr == nil && guard.EventExists {
+		// El evento ya tiene su operación: un procesamiento anterior la reservó y
+		// no llegó a escribir la decisión. Se completa esa auditoría sin volver a
+		// reservar ni a enviar a QvaPay.
+		if written, err := consumer.operationRepo.DecisionExists(ctx, event.EventID); err == nil && written {
+			_ = repository.MarkProcessed(ctx, event.EventID, postgres.NowMS())
+			consumer.processed.Add(1)
+			return
+		}
+		existing, err := consumer.operationRepo.Get(ctx, event.EventID)
+		if err != nil {
+			consumer.failed.Add(1)
+			_ = repository.Fail(ctx, event.EventID, event.Attempts, postgres.NowMS(), err.Error())
+			return
+		}
+		consumer.recoverDecision(ctx, repository, event, payload, existing)
+		return
+	}
+	if guardErr == nil && guard.OfferActive {
 		consumer.persistBlockedEvent(ctx, repository, event, payload,
 			"Ya existe una operación activa para esta oferta", nowMS)
 		return
@@ -821,58 +866,106 @@ func (consumer *hunterConsumer) consume(
 			Reason: simulated.Reason, CreatedAt: postgres.NowMS(),
 		}
 	}
-	if err := repository.CompleteWithDecision(ctx, postgres.CoreDecision{
+	decision := postgres.CoreDecision{
 		EventID: event.EventID, OfferUUID: payload.OfferUUID, Coin: payload.Coin,
 		Side: payload.Side, HunterDecision: payload.Decision, CoreKind: result.Kind,
 		Allowed: result.Allowed, Amount: amount.Format(8), Receive: receive.Format(8),
 		Rate: rate.Format(8), Reason: reason, ChecksJSON: string(checksJSON),
 		CreatedAt: postgres.NowMS(), Execution: execution,
-	}, postgres.NowMS()); err != nil {
+	}
+	if !result.Allowed {
+		consumer.blocked.Add(1)
+		consumer.persistDecisionSync(ctx, repository, event, decision)
+		return
+	}
+	consumer.allowed.Add(1)
+	if execution != nil {
+		consumer.executions.Add(1)
+	}
+	now := postgres.NowMS()
+	operation, operationErr := core.NewOperation(event.EventID, amount, receive, now)
+	if operationErr != nil {
+		consumer.logger.Warn("crear operación shadow falló", "event_id", event.EventID, "error", operationErr)
+		consumer.persistDecisionSync(ctx, repository, event, decision)
+		return
+	}
+	operation.State = core.StateReserved
+	operation.UpdatedAt = now
+	if err := consumer.operationRepo.CreateReserved(ctx, operation, payload.OfferUUID, payload.Side); err != nil {
+		if errors.Is(err, postgres.ErrCoreOperationExists) {
+			consumer.logger.Debug("operación shadow ya existía", "event_id", event.EventID)
+		} else {
+			consumer.failed.Add(1)
+			consumer.logger.Warn("crear operación shadow falló", "event_id", event.EventID, "error", err)
+		}
+		consumer.persistDecisionSync(ctx, repository, event, decision)
+		return
+	}
+	consumer.operations.Add(1)
+	consumer.invalidateUsage()
+	// La reserva ya es durable: el envío no espera a la auditoría de decisión.
+	if consumer.trader != nil {
+		task := executionTask{
+			eventID: event.EventID, payload: payload,
+			amount: amount, receive: receive,
+			flexible: payload.OfferKind == "flexible",
+		}
+		select {
+		case consumer.applyQueue <- task:
+		case <-ctx.Done():
+			consumer.persistDecisionSync(ctx, repository, event, decision)
+			return
+		}
+	}
+	if consumer.decisions.submit(ctx, decisionJob{
+		repository: repository, decision: decision,
+		eventID: event.EventID, attempts: event.Attempts,
+	}) {
+		consumer.processed.Add(1)
+		return
+	}
+	consumer.persistDecisionSync(ctx, repository, event, decision)
+}
+
+// persistDecisionSync escribe la decisión y cierra el evento en el mismo
+// paso. Se usa fuera del camino de envío: bloqueos, duplicados y respaldo.
+func (consumer *hunterConsumer) persistDecisionSync(
+	ctx context.Context,
+	repository *postgres.HunterEventRepository,
+	event postgres.HunterEvent,
+	decision postgres.CoreDecision,
+) {
+	if err := repository.CompleteWithDecision(ctx, decision, postgres.NowMS()); err != nil {
 		consumer.failed.Add(1)
 		_ = repository.Fail(ctx, event.EventID, event.Attempts, postgres.NowMS(), err.Error())
 		consumer.logger.Warn("persistir decisión core falló", "event_id", event.EventID, "error", err)
 		return
 	}
 	consumer.processed.Add(1)
-	if result.Allowed {
-		consumer.allowed.Add(1)
-		if execution != nil {
-			consumer.executions.Add(1)
-		}
-		now := postgres.NowMS()
-		operation, operationErr := core.NewOperation(event.EventID, amount, receive, now)
-		if operationErr != nil {
-			consumer.logger.Warn("crear operación shadow falló", "event_id", event.EventID, "error", operationErr)
-		} else {
-			operation.State = core.StateReserved
-			operation.UpdatedAt = now
-			if err := consumer.operationRepo.Create(ctx, operation); err != nil {
-				if errors.Is(err, postgres.ErrCoreOperationExists) {
-					consumer.logger.Debug("operación shadow ya existía", "event_id", event.EventID)
-				} else {
-					consumer.failed.Add(1)
-					consumer.logger.Warn("crear operación shadow falló", "event_id", event.EventID, "error", err)
-				}
-			} else {
-				consumer.operations.Add(1)
-				consumer.invalidateUsage()
-				if consumer.trader != nil {
-					task := executionTask{
-						eventID: event.EventID, payload: payload,
-						amount: amount, receive: receive,
-						flexible: payload.OfferKind == "flexible",
-					}
-					select {
-					case consumer.applyQueue <- task:
-					case <-ctx.Done():
-						return
-					}
-				}
-			}
-		}
-	} else {
-		consumer.blocked.Add(1)
+}
+
+// recoverDecision completa la auditoría de un evento cuya operación ya existe.
+// No reencola: si la operación seguía reservada, el arranque la recupera.
+func (consumer *hunterConsumer) recoverDecision(
+	ctx context.Context,
+	repository *postgres.HunterEventRepository,
+	event postgres.HunterEvent,
+	payload hunterPayload,
+	operation core.Operation,
+) {
+	rate, _ := decimal.Parse(strings.TrimSpace(payload.Rate))
+	decision := postgres.CoreDecision{
+		EventID: event.EventID, OfferUUID: payload.OfferUUID, Coin: payload.Coin,
+		Side: payload.Side, HunterDecision: payload.Decision, CoreKind: "apply",
+		Allowed: true, Amount: operation.QusdAmount.Format(8),
+		Receive: operation.FiatAmount.Format(8), Rate: rate.Format(8),
+		Reason:     "Decisión recuperada: la operación ya estaba reservada.",
+		ChecksJSON: "[]", CreatedAt: postgres.NowMS(),
 	}
+	consumer.logger.Info("decisión recuperada de una operación existente",
+		"event_id", event.EventID, "offer_uuid", payload.OfferUUID, "state", operation.State)
+	consumer.allowed.Add(1)
+	consumer.persistDecisionSync(ctx, repository, event, decision)
 }
 
 // recordLocalOperation publica la operación del motor Go en la tabla que lee
@@ -1090,7 +1183,7 @@ func remaining(limit, used decimal.Value) decimal.Value {
 
 const (
 	controlCacheTTL       = time.Second
-	balanceRefreshEvery   = time.Second
+	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
 )
 

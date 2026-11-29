@@ -138,9 +138,9 @@ func TestCoreOperationRepositoryRejectsInvalidTransitions(t *testing.T) {
 	}
 
 	invalid := newCoreOperation(t, "op-not-created", 100)
-	invalid.State = core.StateReserved
+	invalid.State = core.StateConfirmed
 	if err := repository.Create(ctx, invalid); err == nil {
-		t.Fatal("Create aceptó una operación que no está en created")
+		t.Fatal("Create aceptó una operación que no está en created ni reserved")
 	}
 	if _, err := repository.Get(ctx, "op-not-created"); err == nil {
 		t.Fatal("Create persistió una operación con estado inválido")
@@ -313,9 +313,26 @@ func TestActiveForOfferBloqueaHastaTerminarLaOperacionLocal(t *testing.T) {
 	repository := postgres.NewCoreOperationRepository(pool)
 	ctx := context.Background()
 	offer := "offer-active-test"
+	for _, query := range []string{
+		`DELETE FROM shadow.core_operations WHERE operation_id = 'op-active-test'`,
+		`DELETE FROM shadow.core_decisions WHERE event_id = 'op-active-test'`,
+		`DELETE FROM shadow.hunter_events WHERE event_id = 'op-active-test'`,
+		`DELETE FROM shadow.local_operations WHERE uuid = 'offer-active-test'`,
+	} {
+		if _, err := pool.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
 	operation := newCoreOperation(t, "op-active-test", 100)
 	operation.State = core.StateReserved
-	if err := repository.Create(ctx, operation); err != nil {
+	if err := repository.CreateReserved(ctx, operation, offer, "buy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.hunter_events
+			(event_id, offer_uuid, coin, side, decision, rate, payload_json, state, available_at, created_at)
+		VALUES ($1, $2, 'BANK_CUP', 'buy', 'auto_buy', '1.1', '{}', 'processed', 1, 100)`,
+		operation.ID, offer); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `
@@ -344,7 +361,137 @@ func TestActiveForOfferBloqueaHastaTerminarLaOperacionLocal(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE shadow.local_operations SET state='completed' WHERE uuid=$1`, offer); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := repository.Transition(ctx, operation.ID, core.StateSubmitted, 200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.Transition(ctx, operation.ID, core.StateConfirmed, 300); err != nil {
+		t.Fatal(err)
+	}
 	if active, err := repository.ActiveForOffer(ctx, offer); err != nil || active {
 		t.Fatalf("con operación terminada no debe bloquear: active=%v err=%v", active, err)
+	}
+}
+
+func TestCreateReservedValidaAntesDeEscribir(t *testing.T) {
+	repository := &postgres.CoreOperationRepository{}
+	operation := newCoreOperation(t, "op-validate", 100)
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(context.Background(), operation, "", "buy"); err == nil {
+		t.Fatal("sin oferta debe rechazarse")
+	}
+	if err := repository.CreateReserved(context.Background(), operation, "offer-1", "lateral"); err == nil {
+		t.Fatal("un lado inválido debe rechazarse")
+	}
+	created := operation
+	created.State = core.StateConfirmed
+	if err := repository.CreateReserved(context.Background(), created, "offer-1", "buy"); err == nil {
+		t.Fatal("solo puede reservar una operación en estado reserved")
+	}
+}
+
+func TestActiveForOfferSinFilaDeDecision(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	ctx := context.Background()
+	operation := newCoreOperation(t, "op-no-decision", 100)
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, operation, "offer-no-decision", "sell"); err != nil {
+		t.Fatal(err)
+	}
+	active, err := repository.ActiveForOffer(ctx, "offer-no-decision")
+	if err != nil || !active {
+		t.Fatalf("una reserva sin decisión escrita debe bloquear la oferta: active=%v err=%v", active, err)
+	}
+	usage, err := repository.Usage(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.SellQusdExposure.Format(2) != "12.50" || usage.ActiveOperations.Format(0) != "1" {
+		t.Fatalf("uso = sell:%s activas:%s", usage.SellQusdExposure.Format(2), usage.ActiveOperations.Format(0))
+	}
+	if err := repository.CreateReserved(ctx, operation, "offer-no-decision", "sell"); !errors.Is(err, postgres.ErrCoreOperationExists) {
+		t.Fatalf("un duplicado debe reconocerse: %v", err)
+	}
+}
+
+func TestOfferGuardYRecuperacionDeDecision(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	events := postgres.NewHunterEventRepository(pool)
+	ctx := context.Background()
+	const eventID, offer = "op-guard", "offer-guard"
+	for _, query := range []string{
+		`DELETE FROM shadow.core_operations WHERE operation_id = 'op-guard'`,
+		`DELETE FROM shadow.core_decisions WHERE event_id = 'op-guard'`,
+		`DELETE FROM shadow.hunter_events WHERE event_id = 'op-guard'`,
+	} {
+		if _, err := pool.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guard, err := repository.OfferGuard(ctx, eventID, offer)
+	if err != nil || guard.EventExists || guard.OfferActive {
+		t.Fatalf("guarda inicial = %+v err=%v", guard, err)
+	}
+	operation := newCoreOperation(t, eventID, 100)
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, operation, offer, "buy"); err != nil {
+		t.Fatal(err)
+	}
+	guard, err = repository.OfferGuard(ctx, eventID, offer)
+	if err != nil || !guard.EventExists || !guard.OfferActive {
+		t.Fatalf("guarda con reserva = %+v err=%v", guard, err)
+	}
+	if written, err := repository.DecisionExists(ctx, eventID); err != nil || written {
+		t.Fatalf("la decisión aún no debe existir: %v %v", written, err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.hunter_events
+			(event_id, offer_uuid, coin, side, decision, rate, payload_json, state, available_at, created_at)
+		VALUES ($1, $2, 'BANK_CUP', 'buy', 'auto_buy', '1', '{}', 'claimed', 1, 1)`, eventID, offer); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.MarkProcessed(ctx, eventID, 200); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT state FROM shadow.hunter_events WHERE event_id=$1`, eventID).Scan(&state); err != nil || state != "processed" {
+		t.Fatalf("estado = %q err=%v", state, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE shadow.hunter_events SET state='claimed' WHERE event_id=$1`, eventID); err != nil {
+		t.Fatal(err)
+	}
+	if reset, err := events.ResetClaimed(ctx, 300); err != nil || reset < 1 {
+		t.Fatalf("reset = %d err=%v", reset, err)
+	}
+}
+
+func TestClaimOrInsertReclamaSinDuplicar(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	events := postgres.NewHunterEventRepository(pool)
+	ctx := context.Background()
+	const eventID, offer = "op-ingest", "offer-ingest"
+	for _, query := range []string{
+		`DELETE FROM shadow.core_operations WHERE operation_id = 'op-ingest'`,
+		`DELETE FROM shadow.core_decisions WHERE event_id = 'op-ingest'`,
+		`DELETE FROM shadow.hunter_events WHERE event_id = 'op-ingest'`,
+	} {
+		if _, err := pool.Exec(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := postgres.HunterEvent{EventID: eventID, PayloadJSON: `{"offerUuid":"offer-ingest"}`, Attempts: 1}
+	claimed, err := events.ClaimOrInsert(ctx, event, offer, "BANK_CUP", "buy", "auto_buy", "1200", "ingest", 100)
+	if err != nil || !claimed {
+		t.Fatalf("primer claim = %v err=%v", claimed, err)
+	}
+	if claimed, err := events.ClaimOrInsert(ctx, event, offer, "BANK_CUP", "buy", "auto_buy", "1200", "ingest", 200); err != nil || claimed {
+		t.Fatalf("un evento ya reclamado no debe reclamarse: %v err=%v", claimed, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE shadow.hunter_events SET state='pending' WHERE event_id=$1`, eventID); err != nil {
+		t.Fatal(err)
+	}
+	if claimed, err := events.ClaimOrInsert(ctx, event, offer, "BANK_CUP", "buy", "auto_buy", "1200", "ingest", 300); err != nil || !claimed {
+		t.Fatalf("un evento pendiente debe reclamarse: %v err=%v", claimed, err)
 	}
 }

@@ -6,9 +6,11 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -37,6 +39,9 @@ type config struct {
 	DatabaseURL string
 	ShadowMode  bool
 	ServiceName string
+	// IngestToken autoriza el camino directo hunter → core. Vacío lo desactiva.
+	IngestToken   string
+	IngestEnabled bool
 }
 
 // loadConfig lee la configuración exclusivamente del entorno.
@@ -59,6 +64,15 @@ func loadConfig() (config, error) {
 			return config{}, fmt.Errorf("SHADOW_MODE inválido: %q", raw)
 		}
 		cfg.ShadowMode = shadow
+	}
+	cfg.IngestToken = strings.TrimSpace(os.Getenv("HUNTER_FEED_TOKEN"))
+	cfg.IngestEnabled = cfg.IngestToken != ""
+	if raw := strings.TrimSpace(os.Getenv("CORE_INGEST_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, fmt.Errorf("CORE_INGEST_ENABLED inválido: %q", raw)
+		}
+		cfg.IngestEnabled = enabled && cfg.IngestToken != ""
 	}
 
 	return cfg, nil
@@ -164,11 +178,13 @@ func run(logger *slog.Logger) error {
 type shadowStatsFunc func(context.Context) (shadow.Stats, error)
 
 type app struct {
-	cfg         config
-	readyCheck  func(context.Context) error
-	shadowStats shadowStatsFunc
-	consumer    *hunterConsumer
-	requests    atomic.Uint64
+	cfg           config
+	readyCheck    func(context.Context) error
+	shadowStats   shadowStatsFunc
+	consumer      *hunterConsumer
+	requests      atomic.Uint64
+	ingestToken   string
+	ingestEnabled bool
 }
 
 // newHandler construye el router HTTP. readyCheck nil significa que no hay
@@ -183,12 +199,16 @@ func newHandler(
 	if len(consumers) > 0 {
 		consumer = consumers[0]
 	}
-	a := &app{cfg: cfg, readyCheck: readyCheck, shadowStats: shadowStats, consumer: consumer}
+	a := &app{
+		cfg: cfg, readyCheck: readyCheck, shadowStats: shadowStats, consumer: consumer,
+		ingestToken: cfg.IngestToken, ingestEnabled: cfg.IngestEnabled,
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.handleHealthz)
 	mux.HandleFunc("GET /readyz", a.handleReadyz)
 	mux.HandleFunc("GET /metrics", a.handleMetrics)
+	mux.HandleFunc("POST /internal/candidates", a.handleCandidate)
 	mux.HandleFunc("/", a.handleNotFound)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -321,6 +341,38 @@ func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "# HELP trading_core_shadow_stats_error Error consultando estadísticas shadow.\n")
 	fmt.Fprintf(w, "# TYPE trading_core_shadow_stats_error gauge\n")
 	fmt.Fprintf(w, "trading_core_shadow_stats_error %d\n", statsErr)
+}
+
+const candidateMaxBody = 16 << 10
+
+// handleCandidate recibe un candidato del hunter por el camino directo. Responde
+// en cuanto lo encola; el carril serializado es el que decide y aplica.
+func (a *app) handleCandidate(w http.ResponseWriter, r *http.Request) {
+	if !a.ingestEnabled || a.consumer == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"status": "not_found"})
+		return
+	}
+	if subtle.ConstantTimeCompare(
+		[]byte(r.Header.Get("X-Hunter-Feed-Token")), []byte(a.ingestToken),
+	) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "unauthorized"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, candidateMaxBody+1))
+	if err != nil || len(body) > candidateMaxBody {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "bad_request"})
+		return
+	}
+	payload, err := parseHunterPayload(string(body))
+	if err != nil || payload.EventID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "invalid_candidate"})
+		return
+	}
+	if !a.consumer.EnqueueCandidate(body) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "ingest_busy"})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 }
 
 func (a *app) handleNotFound(w http.ResponseWriter, _ *http.Request) {

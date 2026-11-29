@@ -58,6 +58,38 @@ func (repository *CoreOperationRepository) Create(ctx context.Context, operation
 	return nil
 }
 
+// CreateReserved inserta una operación reservada junto con su oferta y su lado.
+// La guarda de doble aplicación y el cálculo de exposición leen estos campos
+// directamente, así que no dependen de que la decisión ya esté escrita.
+func (repository *CoreOperationRepository) CreateReserved(
+	ctx context.Context,
+	operation core.Operation,
+	offerUUID, side string,
+) error {
+	if operation.State != core.StateReserved {
+		return fmt.Errorf("operación core %q: CreateReserved requiere estado reserved, recibido %q", operation.ID, operation.State)
+	}
+	if offerUUID == "" || (side != "buy" && side != "sell") {
+		return fmt.Errorf("operación core %q: oferta o lado inválidos", operation.ID)
+	}
+	tag, err := repository.pool.Exec(ctx, `
+		INSERT INTO shadow.core_operations
+			(operation_id, state, qusd_amount, fiat_amount, order_uuid, updated_at, created_at, offer_uuid, side)
+		VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)
+		ON CONFLICT (operation_id) DO NOTHING`,
+		operation.ID, string(operation.State),
+		operation.QusdAmount.Format(8), operation.FiatAmount.Format(8),
+		operation.OrderUUID, operation.UpdatedAt, offerUUID, side,
+	)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: %q", ErrCoreOperationExists, operation.ID)
+	}
+	return nil
+}
+
 // Get devuelve la operación persistida. Falla si no existe.
 func (repository *CoreOperationRepository) Get(ctx context.Context, id string) (core.Operation, error) {
 	operation, _, err := repository.load(ctx, id)
@@ -110,9 +142,8 @@ func (repository *CoreOperationRepository) ActiveForOffer(
 		SELECT EXISTS (
 			SELECT 1
 			FROM shadow.core_operations o
-			JOIN shadow.core_decisions d ON d.event_id = o.operation_id
-			LEFT JOIN shadow.local_operations l ON l.uuid = d.offer_uuid
-			WHERE d.offer_uuid = $1
+			LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
+			WHERE o.offer_uuid = $1
 			  AND (
 			    o.state IN ('reserved', 'submitted', 'uncertain')
 			    OR (
@@ -123,6 +154,43 @@ func (repository *CoreOperationRepository) ActiveForOffer(
 		)`, offerUUID,
 	).Scan(&active)
 	return active, err
+}
+
+// OfferGuard resuelve en una sola consulta si el evento ya tiene operación y
+// si la oferta tiene otra operación activa. Evita dos viajes a la base en el
+// camino caliente del apply.
+type OfferGuard struct {
+	EventExists bool
+	OfferActive bool
+}
+
+func (repository *CoreOperationRepository) OfferGuard(
+	ctx context.Context,
+	eventID, offerUUID string,
+) (OfferGuard, error) {
+	var guard OfferGuard
+	err := repository.pool.QueryRow(ctx, `
+		SELECT
+			EXISTS (SELECT 1 FROM shadow.core_operations WHERE operation_id = $1),
+			EXISTS (
+				SELECT 1
+				FROM shadow.core_operations o
+				LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
+				WHERE o.offer_uuid = $2
+				  AND (
+				    o.state IN ('reserved', 'submitted', 'uncertain')
+				    OR (o.state = 'confirmed' AND l.state IN ('applied', 'acknowledged', 'paid', 'uncertain'))
+				  )
+			)`, eventID, offerUUID).Scan(&guard.EventExists, &guard.OfferActive)
+	return guard, err
+}
+
+// DecisionExists indica si la auditoría de decisión ya está escrita.
+func (repository *CoreOperationRepository) DecisionExists(ctx context.Context, eventID string) (bool, error) {
+	var exists bool
+	err := repository.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM shadow.core_decisions WHERE event_id = $1)`, eventID).Scan(&exists)
+	return exists, err
 }
 
 // SetOrder persiste la orden flexible que devolvió QvaPay. Se escribe antes de
@@ -181,9 +249,8 @@ func (repository *CoreOperationRepository) Usage(
 	var active int64
 	err := repository.pool.QueryRow(ctx, `
 		WITH active AS (
-			SELECT o.qusd_amount, d.side
+			SELECT o.qusd_amount, o.side
 			FROM shadow.core_operations o
-			LEFT JOIN shadow.core_decisions d ON d.event_id = o.operation_id
 			WHERE o.state IN ('reserved', 'submitted', 'uncertain')
 		),
 		daily AS (
