@@ -74,7 +74,7 @@ func TestFastApplyWindowValidatesEnvironment(t *testing.T) {
 
 func TestControlFlagsCacheYLecturaFresca(t *testing.T) {
 	consumer := &hunterConsumer{controlPaused: true, controlAt: time.Now()}
-	paused, emergency, err := consumer.controlFlags(context.Background(), false)
+	paused, emergency, err := consumer.controlFlags(context.Background(), time.Minute)
 	if err != nil || !paused || emergency {
 		t.Fatalf("la copia cacheada debe usarse sin tocar la base: paused=%v emergency=%v err=%v", paused, emergency, err)
 	}

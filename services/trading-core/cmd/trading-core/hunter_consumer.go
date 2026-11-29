@@ -511,7 +511,7 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 			if reason == "" && consumer.offerRequirementsBlocked(task.payload.OfferUUID, time.Now()) {
 				reason = "Oferta bloqueada: requisitos de la contraparte no cumplidos"
 			}
-			if reason == "" && !consumer.canApplyNow(ctx, task.payload, true) {
+			if reason == "" && !consumer.canApplyNow(ctx, task.payload, controlWorkerMaxAge) {
 				reason = "cacería pausada, control runtime no disponible o cotización vencida"
 			}
 			canMS := time.Since(started).Milliseconds()
@@ -683,15 +683,15 @@ func (consumer *hunterConsumer) ownAccountUUID(ctx context.Context) string {
 // ya cacheado. Evita una lectura de runtime_config en el camino crítico del
 // apply; el snapshot se refresca cada 10 s y antes de cada evento.
 //
-// fresh=true lee la pausa en la base justo antes de la mutación (worker). Con
-// fresh=false usa una copia de hasta controlCacheTTL para decidir si se encola;
-// el worker vuelve a comprobar antes de enviar, así que la barrera de seguridad
-// no depende de la caché.
-func (consumer *hunterConsumer) canApplyNow(ctx context.Context, payload hunterPayload, fresh bool) bool {
+// maxAge acota la antigüedad de la copia de pausa. La decisión usa
+// controlCacheTTL; el worker 250 ms, justo antes de la mutación. Así la barrera
+// de seguridad no depende de una copia de un segundo, pero el apply no paga una
+// consulta en cada evento si acaba de leerla.
+func (consumer *hunterConsumer) canApplyNow(ctx context.Context, payload hunterPayload, maxAge time.Duration) bool {
 	if consumer == nil || consumer.runtime == nil {
 		return false
 	}
-	paused, emergency, err := consumer.controlFlags(ctx, fresh)
+	paused, emergency, err := consumer.controlFlags(ctx, maxAge)
 	if err != nil || paused || emergency {
 		return false
 	}
@@ -761,7 +761,7 @@ func (consumer *hunterConsumer) consume(
 			"Oferta bloqueada: requisitos de la contraparte no cumplidos", postgres.NowMS())
 		return
 	}
-	if !consumer.canApplyNow(ctx, payload, false) {
+	if !consumer.canApplyNow(ctx, payload, controlCacheTTL) {
 		consumer.persistBlockedEvent(ctx, repository, event, payload,
 			"Cacería pausada, mercado desactivado o cotización vencida", postgres.NowMS())
 		return
@@ -770,7 +770,8 @@ func (consumer *hunterConsumer) consume(
 	receive, _ := decimal.Parse(payload.Receive)
 	rate, _ := decimal.Parse(payload.Rate)
 	nowMS := postgres.NowMS()
-	usage := consumer.currentUsage(ctx, nowMS)
+	dayStart := nowMS - nowMS%86_400_000
+	guard, usage, guardErr := consumer.guardAndUsage(ctx, event.EventID, payload.OfferUUID, dayStart)
 	// El capital QUSD solo limita las ventas: la compra se decide con fiat. El
 	// saldo para la simulación/auditoría sí se conserva, usando el snapshot sin
 	// añadir la lectura en vivo al camino crítico de compra.
@@ -787,7 +788,6 @@ func (consumer *hunterConsumer) consume(
 			executionBalance = snapshot
 		}
 	}
-	guard, guardErr := consumer.operationRepo.OfferGuard(ctx, event.EventID, payload.OfferUUID)
 	if guardErr != nil && consumer.logger != nil {
 		consumer.logger.Warn("no se pudo comprobar la guarda de la oferta",
 			"event_id", event.EventID, "error", guardErr)
@@ -1183,15 +1183,16 @@ func remaining(limit, used decimal.Value) decimal.Value {
 
 const (
 	controlCacheTTL       = time.Second
+	controlWorkerMaxAge   = 250 * time.Millisecond
 	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
 )
 
 // controlFlags devuelve la pausa y la parada de emergencia. Con fresh=false
 // reutiliza la última lectura durante controlCacheTTL.
-func (consumer *hunterConsumer) controlFlags(ctx context.Context, fresh bool) (bool, bool, error) {
+func (consumer *hunterConsumer) controlFlags(ctx context.Context, maxAge time.Duration) (bool, bool, error) {
 	consumer.controlMu.Lock()
-	if !fresh && !consumer.controlAt.IsZero() && time.Since(consumer.controlAt) < controlCacheTTL {
+	if maxAge > 0 && !consumer.controlAt.IsZero() && time.Since(consumer.controlAt) < maxAge {
 		paused, emergency := consumer.controlPaused, consumer.controlEmergency
 		consumer.controlMu.Unlock()
 		return paused, emergency, nil
@@ -1284,30 +1285,31 @@ func (consumer *hunterConsumer) liveBalance(ctx context.Context) (decimal.Value,
 	return user.Balance, true
 }
 
-// currentUsage cachea el consumo de riesgo un cuarto de segundo. Las
-// operaciones nuevas invalidan la caché para no sobrepasar exposición.
-func (consumer *hunterConsumer) currentUsage(ctx context.Context, nowMS int64) core.Usage {
+// guardAndUsage combina la guarda de la oferta y el uso de riesgo. Si la copia
+// de uso es reciente solo consulta la guarda; si expiró, una sola consulta
+// devuelve ambas cosas.
+func (consumer *hunterConsumer) guardAndUsage(
+	ctx context.Context,
+	eventID, offerUUID string,
+	dailySinceMS int64,
+) (postgres.OfferGuard, core.Usage, error) {
 	now := time.Now()
 	consumer.usageMu.Lock()
 	if !consumer.usageAt.IsZero() && now.Sub(consumer.usageAt) < 250*time.Millisecond {
 		usage := consumer.usageValue
 		consumer.usageMu.Unlock()
-		return usage
+		guard, err := consumer.operationRepo.OfferGuard(ctx, eventID, offerUUID)
+		return guard, usage, err
 	}
 	consumer.usageMu.Unlock()
-	dayStart := nowMS - nowMS%86_400_000
-	usage, err := consumer.operationRepo.Usage(ctx, dayStart)
-	if err != nil {
-		if consumer.logger != nil && ctx.Err() == nil {
-			consumer.logger.Warn("no se pudo leer el uso de riesgo", "error", err)
-		}
-		return core.Usage{}
+	guard, usage, err := consumer.operationRepo.GuardAndUsage(ctx, eventID, offerUUID, dailySinceMS)
+	if err == nil {
+		consumer.usageMu.Lock()
+		consumer.usageValue = usage
+		consumer.usageAt = now
+		consumer.usageMu.Unlock()
 	}
-	consumer.usageMu.Lock()
-	consumer.usageValue = usage
-	consumer.usageAt = now
-	consumer.usageMu.Unlock()
-	return usage
+	return guard, usage, err
 }
 
 func (consumer *hunterConsumer) invalidateUsage() {

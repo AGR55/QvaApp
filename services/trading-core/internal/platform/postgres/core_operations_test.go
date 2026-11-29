@@ -495,3 +495,50 @@ func TestClaimOrInsertReclamaSinDuplicar(t *testing.T) {
 		t.Fatalf("un evento pendiente debe reclamarse: %v err=%v", claimed, err)
 	}
 }
+
+func TestGuardAndUsageCombinaGuardaYUso(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	ctx := context.Background()
+	operation := newCoreOperation(t, "op-combined", 100)
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, operation, "offer-combined", "sell"); err != nil {
+		t.Fatal(err)
+	}
+	guard, usage, err := repository.GuardAndUsage(ctx, "op-combined", "offer-combined", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !guard.EventExists || !guard.OfferActive {
+		t.Fatalf("guarda = %+v", guard)
+	}
+	if usage.SellQusdExposure.Format(2) != "12.50" || usage.ActiveOperations.Format(0) != "1" {
+		t.Fatalf("uso = sell:%s activas:%s", usage.SellQusdExposure.Format(2), usage.ActiveOperations.Format(0))
+	}
+	separate, err := repository.OfferGuard(ctx, "op-combined", "offer-combined")
+	if err != nil || separate != guard {
+		t.Fatalf("la consulta combinada difiere de OfferGuard: %+v vs %+v err=%v", guard, separate, err)
+	}
+}
+
+func TestSubmitReservedTransicionaUnaSolaVez(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	ctx := context.Background()
+	operation := newCoreOperation(t, "op-submit", 100)
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, operation, "offer-submit", "buy"); err != nil {
+		t.Fatal(err)
+	}
+	submitted, err := repository.SubmitReserved(ctx, "op-submit", 200)
+	if err != nil || !submitted {
+		t.Fatalf("submit = %v err=%v", submitted, err)
+	}
+	persisted, err := repository.Get(ctx, "op-submit")
+	if err != nil || persisted.State != core.StateSubmitted {
+		t.Fatalf("estado = %s err=%v", persisted.State, err)
+	}
+	if submitted, err := repository.SubmitReserved(ctx, "op-submit", 300); err != nil || submitted {
+		t.Fatalf("no debe transicionar dos veces: %v err=%v", submitted, err)
+	}
+}

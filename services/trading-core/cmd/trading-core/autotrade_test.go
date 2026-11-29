@@ -26,6 +26,14 @@ func (repo *fakeOperationRepo) Get(context.Context, string) (core.Operation, err
 	return repo.operation, nil
 }
 
+func (repo *fakeOperationRepo) SubmitReserved(ctx context.Context, id string, now int64) (bool, error) {
+	if repo.operation.State != core.StateReserved {
+		return false, nil
+	}
+	_, err := repo.Transition(ctx, id, core.StateSubmitted, now)
+	return err == nil, err
+}
+
 func (repo *fakeOperationRepo) SetOrder(_ context.Context, _ string, orderUUID string) error {
 	repo.orders = append(repo.orders, orderUUID)
 	repo.operation.OrderUUID = orderUUID
@@ -442,5 +450,22 @@ func TestSizePayloadAmountRejectsFixedBelowMarketMinimum(t *testing.T) {
 	}
 	if !strings.Contains(reason, "mínimo") {
 		t.Fatalf("reason = %q, se esperaba mención al mínimo", reason)
+	}
+}
+
+func TestAutoTraderNoReaplicaUnaOperacionYaEnviada(t *testing.T) {
+	operation, _ := reservedOperation(t).Transition(core.StateSubmitted, 3000)
+	repo := &fakeOperationRepo{operation: operation}
+	executor := &fakeExecutor{order: "order-1"}
+	trader := &autoTrader{executor: executor}
+	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != core.StateUncertain {
+		t.Fatalf("state = %s, quiero uncertain", state)
+	}
+	if executor.calls != 0 {
+		t.Fatalf("no debía reaplicar, llamadas = %d", executor.calls)
 	}
 }

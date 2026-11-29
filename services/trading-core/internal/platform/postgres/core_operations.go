@@ -185,12 +185,90 @@ func (repository *CoreOperationRepository) OfferGuard(
 	return guard, err
 }
 
+// GuardAndUsage resuelve en una sola consulta la guarda de la oferta y el uso
+// de riesgo. Evita dos viajes a la base cuando la caché de uso expira.
+func (repository *CoreOperationRepository) GuardAndUsage(
+	ctx context.Context,
+	eventID, offerUUID string,
+	dailySinceMS int64,
+) (OfferGuard, core.Usage, error) {
+	var guard OfferGuard
+	var exposureText, dailyText, sellText string
+	var active int64
+	err := repository.pool.QueryRow(ctx, `
+		WITH active AS (
+			SELECT o.offer_uuid, o.qusd_amount, o.side, o.state, l.state AS local_state
+			FROM shadow.core_operations o
+			LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
+			WHERE o.state IN ('reserved', 'submitted', 'uncertain')
+			   OR (o.state = 'confirmed' AND l.state IN ('applied', 'acknowledged', 'paid', 'uncertain'))
+		),
+		daily AS (
+			SELECT COALESCE(SUM(qusd_amount::numeric), 0) AS total
+			FROM shadow.core_operations
+			WHERE state IN ('confirmed', 'reconciled') AND updated_at >= $3
+		)
+		SELECT
+			EXISTS (SELECT 1 FROM shadow.core_operations WHERE operation_id = $1),
+			EXISTS (SELECT 1 FROM active WHERE offer_uuid = $2),
+			COALESCE(SUM(qusd_amount::numeric) FILTER (
+				WHERE state IN ('reserved', 'submitted', 'uncertain')
+			), 0)::text,
+			(SELECT total FROM daily)::text,
+			COUNT(*) FILTER (WHERE state IN ('reserved', 'submitted', 'uncertain')),
+			COALESCE(SUM(qusd_amount::numeric) FILTER (
+				WHERE state IN ('reserved', 'submitted', 'uncertain') AND side = 'sell'
+			), 0)::text
+		FROM active`, eventID, offerUUID, dailySinceMS,
+	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, err
+	}
+	exposure, err := decimal.Parse(exposureText)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, fmt.Errorf("exposición core inválida: %w", err)
+	}
+	daily, err := decimal.Parse(dailyText)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, fmt.Errorf("volumen diario core inválido: %w", err)
+	}
+	sell, err := decimal.Parse(sellText)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, fmt.Errorf("exposición de venta inválida: %w", err)
+	}
+	return guard, core.Usage{
+		ConcurrentQusdExposure: exposure,
+		DailyAppliedQusd:       daily,
+		ActiveOperations:       decimal.FromInt(active),
+		SellQusdExposure:       sell,
+	}, nil
+}
+
 // DecisionExists indica si la auditoría de decisión ya está escrita.
 func (repository *CoreOperationRepository) DecisionExists(ctx context.Context, eventID string) (bool, error) {
 	var exists bool
 	err := repository.pool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM shadow.core_decisions WHERE event_id = $1)`, eventID).Scan(&exists)
 	return exists, err
+}
+
+// SubmitReserved pasa una operación reservada a submitted en una sola
+// sentencia condicional. Evita el Get + Transition (tres viajes) en el camino
+// previo al envío. Devuelve false si ya no estaba reservada.
+func (repository *CoreOperationRepository) SubmitReserved(
+	ctx context.Context,
+	id string,
+	now int64,
+) (bool, error) {
+	tag, err := repository.pool.Exec(ctx, `
+		UPDATE shadow.core_operations
+		SET state = 'submitted', updated_at = $2, version = version + 1
+		WHERE operation_id = $1 AND state = 'reserved'`,
+		id, now)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // SetOrder persiste la orden flexible que devolvió QvaPay. Se escribe antes de

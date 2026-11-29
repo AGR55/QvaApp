@@ -68,6 +68,7 @@ func (executor *qvapayTradeExecutor) Apply(ctx context.Context, offerUUID string
 
 type operationTransitioner interface {
 	Get(ctx context.Context, id string) (core.Operation, error)
+	SubmitReserved(ctx context.Context, id string, now int64) (bool, error)
 	SetOrder(ctx context.Context, id, orderUUID string) error
 	Transition(ctx context.Context, id string, state core.OperationState, now int64) (core.Operation, error)
 }
@@ -95,23 +96,31 @@ func (trader *autoTrader) Execute(
 	if trader == nil {
 		return "", errors.New("autotrader no configurado")
 	}
-	operation, err := repository.Get(ctx, operationID)
+	submitted, err := repository.SubmitReserved(ctx, operationID, trader.timestamp())
 	if err != nil {
 		return "", err
 	}
-	switch operation.State {
-	case core.StateConfirmed, core.StateRejected, core.StateReconciled:
-		return operation.State, nil
-	case core.StateUncertain:
-		return operation.State, nil
-	case core.StateReserved:
-		operation, err = repository.Transition(ctx, operationID, core.StateSubmitted, trader.timestamp())
+	if !submitted {
+		operation, err := repository.Get(ctx, operationID)
 		if err != nil {
 			return "", err
 		}
-	case core.StateSubmitted:
-	default:
-		return "", errors.New("operación en estado no aplicable")
+		switch operation.State {
+		case core.StateConfirmed, core.StateRejected, core.StateReconciled:
+			return operation.State, nil
+		case core.StateUncertain:
+			return operation.State, nil
+		case core.StateSubmitted:
+			// Ya se envió desde otro worker o antes de un reinicio: no se
+			// reaplica a ciegas; el conciliador resolverá el estado real.
+			return core.StateUncertain, nil
+		case core.StateReserved:
+			if _, err := repository.Transition(ctx, operationID, core.StateSubmitted, trader.timestamp()); err != nil {
+				return "", err
+			}
+		default:
+			return "", errors.New("operación en estado no aplicable")
+		}
 	}
 
 	if trader.dryRun {
