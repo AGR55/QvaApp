@@ -34,6 +34,13 @@ func TestHandleCandidateAceptaYEncola(t *testing.T) {
 	if len(handler.consumer.ingestQueue) != 1 {
 		t.Fatalf("cola = %d", len(handler.consumer.ingestQueue))
 	}
+	job := <-handler.consumer.ingestQueue
+	if job.payload.EventID != "hunter-test" || job.payload.OfferUUID != "offer-1" {
+		t.Fatalf("payload encolado = %+v", job.payload)
+	}
+	if len(job.body) == 0 {
+		t.Fatal("el cuerpo durable debe conservarse para la auditoría")
+	}
 }
 
 func TestHandleCandidateRechazaTokenInvalido(t *testing.T) {
@@ -56,7 +63,7 @@ func TestHandleCandidateRechazaCuerpoInvalido(t *testing.T) {
 
 func TestHandleCandidateDevuelve503SiLaColaEstaLlena(t *testing.T) {
 	handler := candidateTestApp(1)
-	handler.consumer.ingestQueue <- candidateIngest{body: []byte("ocupado")}
+	handler.consumer.ingestQueue <- candidateIngest{body: []byte("ocupado"), payload: hunterPayload{EventID: "hunter-busy"}}
 	recorder := httptest.NewRecorder()
 	handler.handleCandidate(recorder, candidateRequest(candidateTestBody, "secreto"))
 	if recorder.Code != http.StatusServiceUnavailable {

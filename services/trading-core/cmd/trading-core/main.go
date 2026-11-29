@@ -368,7 +368,7 @@ func (a *app) handleCandidate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "invalid_candidate"})
 		return
 	}
-	if !a.consumer.EnqueueCandidate(body) {
+	if !a.consumer.EnqueueCandidate(payload, body) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "ingest_busy"})
 		return
 	}

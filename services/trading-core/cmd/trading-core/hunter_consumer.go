@@ -733,11 +733,6 @@ func (consumer *hunterConsumer) consume(
 	repository *postgres.HunterEventRepository,
 	event postgres.HunterEvent,
 ) {
-	// El carril directo y el bucle de la cola comparten esta sección crítica:
-	// así la guarda de oferta activa y la creación de la operación no se
-	// intercalan entre dos eventos de la misma oferta.
-	consumer.ingestMu.Lock()
-	defer consumer.ingestMu.Unlock()
 	payload, err := parseHunterPayload(event.PayloadJSON)
 	if err != nil {
 		consumer.failed.Add(1)
@@ -745,6 +740,22 @@ func (consumer *hunterConsumer) consume(
 		consumer.logger.Warn("evento hunter inválido", "event_id", event.EventID, "error", err)
 		return
 	}
+	consumer.consumeParsed(ctx, repository, event, payload)
+}
+
+// consumeParsed recibe el payload ya validado. El carril directo parsea una
+// sola vez en el handler y evita repetir JSON en la cola y en consume.
+func (consumer *hunterConsumer) consumeParsed(
+	ctx context.Context,
+	repository *postgres.HunterEventRepository,
+	event postgres.HunterEvent,
+	payload hunterPayload,
+) {
+	// El carril directo y el bucle de la cola comparten esta sección crítica:
+	// así la guarda de oferta activa y la creación de la operación no se
+	// intercalan entre dos eventos de la misma oferta.
+	consumer.ingestMu.Lock()
+	defer consumer.ingestMu.Unlock()
 	// La configuración del panel puede cambiar en cualquier momento; se
 	// refresca (con throttle) antes de decidir con el snapshot vigente.
 	consumer.reloadRuntime(ctx, time.Now())
