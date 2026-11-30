@@ -431,6 +431,12 @@ PY
     core_env="$app_root/core.env"
     existing_core_dry=$(sed -n 's/^CORE_AUTOTRADE_DRY_RUN=//p' "$core_env" 2>/dev/null | tail -1 | tr -d '\r')
     existing_core_dry=${existing_core_dry:-true}
+    magda_token=""
+    if [[ -r /opt/magda-bot/.env ]]; then
+      magda_token=$(sed -n 's/^[[:space:]]*MAGDA_BRIDGE_TOKEN=//p' /opt/magda-bot/.env | tail -n 1 | tr -d '\r')
+      magda_token=${magda_token#\"}
+      magda_token=${magda_token%\"}
+    fi
     temporary_core=$(mktemp "$app_root/core.env.XXXXXX")
     {
       printf 'LOCAL_ENCRYPTION_KEY=%s\n' "$local_key"
@@ -442,12 +448,18 @@ PY
       printf 'NOTIFIER_INTERNAL_TOKEN=%s\n' "$notifier_secret"
       printf 'HUNTER_FEED_TOKEN=%s\n' "$hunter_feed_secret"
       printf 'CORE_INGEST_ENABLED=true\n'
+      printf 'MAGDA_BRIDGE_SOCKET=%s\n' "${MAGDA_BRIDGE_SOCKET:-/run/magda-bot/fiat.sock}"
+      if [[ -n $magda_token ]]; then
+        printf 'MAGDA_BRIDGE_TOKEN=%s\n' "$magda_token"
+      fi
+      printf 'MAGDA_BRIDGE_POLL_MS=%s\n' "${MAGDA_BRIDGE_POLL_MS:-1000}"
+      printf 'MAGDA_BRIDGE_STALE_MS=%s\n' "${MAGDA_BRIDGE_STALE_MS:-30000}"
     } > "$temporary_core"
     chmod 600 "$temporary_core"
     mv -f "$temporary_core" "$core_env"
     export F3_CORE_ENV="$core_env"
     hunter_enabled=true
-    unset local_key encrypted_token encrypted_app_id encrypted_app_secret edge_password trusted_origin hunter_feed_secret
+    unset local_key encrypted_token encrypted_app_id encrypted_app_secret edge_password trusted_origin hunter_feed_secret magda_token
   fi
 fi
 # El notifier necesita Telegram y credenciales de panel para el bot. Se

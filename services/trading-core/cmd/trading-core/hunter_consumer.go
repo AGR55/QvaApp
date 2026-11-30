@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/AGR55/QvaApp/services/shared/decimal"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/core"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/magda"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/vault"
@@ -27,35 +29,40 @@ type hunterConsumer struct {
 	pool *pgxpool.Pool
 	// configMu protege config y configErr: reloadRuntime reemplaza el snapshot
 	// mientras consume lo lee desde otro goroutine.
-	configMu       sync.RWMutex
-	config         core.Config
-	configErr      error
-	runtime        runtimeConfigLoader
-	runtimeAt      atomic.Int64
-	runtimeVersion atomic.Int64
-	logger         *slog.Logger
-	worker         string
-	shadowRepo     *postgres.ShadowRepository
-	operationRepo  *postgres.CoreOperationRepository
-	localOps       *postgres.LocalOperationRepository
-	processed      atomic.Uint64
-	allowed        atomic.Uint64
-	blocked        atomic.Uint64
-	executions     atomic.Uint64
-	operations     atomic.Uint64
-	failed         atomic.Uint64
-	pending        atomic.Int64
-	applied        atomic.Uint64
-	trader         *autoTrader
-	reconciler     *operationReconciler
-	exclusions     *postgres.OfferExclusionRepository
-	notifier       *operationNotifier
-	notifications  *notificationDispatcher
-	decisions      *decisionWriter
-	applyQueue     chan executionTask
-	chat           operationChat
-	identityMu     sync.Mutex
-	ownerUUID      string
+	configMu          sync.RWMutex
+	config            core.Config
+	configErr         error
+	runtime           runtimeConfigLoader
+	runtimeAt         atomic.Int64
+	runtimeVersion    atomic.Int64
+	logger            *slog.Logger
+	worker            string
+	magda             *magda.Bridge
+	partnerFiat       partnerFiatSource
+	coverer           *magda.Coverer
+	fiatWake          chan struct{}
+	lastPublishedFiat atomic.Value
+	shadowRepo        *postgres.ShadowRepository
+	operationRepo     *postgres.CoreOperationRepository
+	localOps          *postgres.LocalOperationRepository
+	processed         atomic.Uint64
+	allowed           atomic.Uint64
+	blocked           atomic.Uint64
+	executions        atomic.Uint64
+	operations        atomic.Uint64
+	failed            atomic.Uint64
+	pending           atomic.Int64
+	applied           atomic.Uint64
+	trader            *autoTrader
+	reconciler        *operationReconciler
+	exclusions        *postgres.OfferExclusionRepository
+	notifier          *operationNotifier
+	notifications     *notificationDispatcher
+	decisions         *decisionWriter
+	applyQueue        chan executionTask
+	chat              operationChat
+	identityMu        sync.Mutex
+	ownerUUID         string
 
 	ingestQueue chan candidateIngest
 	ingestMu    sync.Mutex
@@ -132,6 +139,7 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 	}
 	consumer.applyQueue = make(chan executionTask, 1024)
 	consumer.ingestQueue = make(chan candidateIngest, 512)
+	consumer.fiatWake = make(chan struct{}, 1)
 	consumer.rejected = map[string]time.Time{}
 	consumer.requirementsBlocked = map[string]time.Time{}
 	consumer.trader = buildAutoTrader(logger)
@@ -150,10 +158,11 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 		if reader, err := qvapay.New(envOrDefault("QVAPAY_API_BASE_URL", "https://api.qvapay.com"), token); err == nil {
 			consumer.reconciler = &operationReconciler{
 				pool: pool, reader: reader, repo: consumer.operationRepo,
-				localOps:   consumer.localOps,
-				fiat:       &runtimeconfig.Repository{Pool: pool},
-				exclusions: consumer.exclusions,
-				logger:     logger,
+				localOps:       consumer.localOps,
+				fiat:           &runtimeconfig.Repository{Pool: pool},
+				exclusions:     consumer.exclusions,
+				logger:         logger,
+				runtimeRefresh: consumer.invalidateRuntime,
 			}
 			logger.Info("conciliador QvaPay habilitado")
 		} else {
@@ -177,6 +186,10 @@ type operationChat interface {
 
 type runtimeConfigLoader interface {
 	Load(ctx context.Context) (runtimeconfig.Config, int64, error)
+}
+
+type partnerFiatSource interface {
+	PartnerFiat(coin string) decimal.Value
 }
 
 // sendApplyMessage publica en el chat P2P el mensaje configurado desde la web
@@ -288,6 +301,26 @@ func (consumer *hunterConsumer) run(ctx context.Context) {
 	}
 	consumer.refreshBalance(ctx)
 	consumer.refreshExclusions(ctx)
+	if consumer.magda != nil {
+		go consumer.magda.Run(ctx)
+		coverer := magda.NewCoverer(
+			consumer.magda,
+			&runtimeconfig.Repository{Pool: consumer.pool},
+			newPostgresCoverStore(consumer.pool),
+			consumer.logger,
+			consumer.notifyMagda,
+		)
+		if err := coverer.Load(ctx); err != nil {
+			consumer.logger.Warn("no se pudieron recuperar coberturas fiat pendientes", "error", err)
+		}
+		coverer.SetOnCredit(consumer.invalidateRuntime)
+		consumer.coverer = coverer
+		if consumer.reconciler != nil {
+			consumer.reconciler.coverage = coverer
+		}
+		go coverer.Run(ctx)
+		go consumer.runFiatPublisher(ctx)
+	}
 	go consumer.runBalanceRefresher(ctx)
 	go consumer.runExclusionLoop(ctx)
 	go consumer.runtimeRefreshLoop(ctx)
@@ -814,6 +847,7 @@ func (consumer *hunterConsumer) consumeParsed(
 			"Ya existe una operación activa para esta oferta", nowMS)
 		return
 	}
+	config = consumer.withPartnerFiat(config, payload.Coin)
 	sizedAmount, sizedReceive, sized, sizeReason := sizePayloadAmount(payload, config, usage, rate)
 	if sized {
 		if sizedAmount.Sign() <= 0 {
@@ -1141,10 +1175,7 @@ func sizePayloadAmount(
 	}
 	orderMin, _ := decimal.Parse(strings.TrimSpace(payload.OrderMin))
 	orderMax, _ := decimal.Parse(strings.TrimSpace(payload.OrderMax))
-	fiatAvailable := config.Fiat[payload.Coin]
-	if fiatAvailable.Sign() < 0 {
-		fiatAvailable = decimal.Zero()
-	}
+	fiatAvailable := config.FiatAvailable(payload.Coin)
 	size, err := core.SizeTake(core.TakeInput{
 		AvailableQusd:     available,
 		OrderMin:          orderMin,
@@ -1186,6 +1217,7 @@ const (
 	exclusionCacheTTL     = time.Second
 	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
+	fiatPublishEvery      = 5 * time.Second
 )
 
 // controlFlags devuelve la pausa y la parada de emergencia. Con fresh=false
@@ -1276,6 +1308,124 @@ func (consumer *hunterConsumer) refreshBalance(ctx context.Context) {
 	if snapshot, err := consumer.shadowRepo.LatestQvapayBalance(callCtx); err == nil {
 		consumer.balanceValue = snapshot
 		consumer.balanceAt = time.Now()
+	}
+}
+
+// SetMagdaBridge publica la caché del puente para el hot path y para los
+// trabajadores de cobertura/publicación.
+func (consumer *hunterConsumer) SetMagdaBridge(bridge *magda.Bridge) {
+	consumer.magda = bridge
+	if bridge != nil {
+		consumer.partnerFiat = bridge
+	}
+}
+
+// withPartnerFiat suma el fiat cacheado de Magda al fiat propio. Se ejecuta en
+// memoria y clona el mapa para no contaminar el snapshot compartido: el
+// partner solo se suma una vez y nunca se usa `combined`.
+func (consumer *hunterConsumer) withPartnerFiat(config core.Config, coin string) core.Config {
+	if consumer == nil || consumer.partnerFiat == nil {
+		return config
+	}
+	partner := consumer.partnerFiat.PartnerFiat(coin)
+	if partner.Sign() <= 0 {
+		return config
+	}
+	fiat := make(map[string]decimal.Value, len(config.Fiat)+1)
+	for key, value := range config.Fiat {
+		fiat[key] = value
+	}
+	fiat[coin] = fiat[coin].Add(partner)
+	config.Fiat = fiat
+	return config
+}
+
+// runFiatPublisher publica la foto propia al arrancar y cuando cambia. No
+// participa en la decisión ni bloquea el hot path.
+func (consumer *hunterConsumer) runFiatPublisher(ctx context.Context) {
+	if consumer == nil || consumer.magda == nil {
+		return
+	}
+	lastError := ""
+	publish := func() {
+		config, version, err := consumer.runtime.Load(ctx)
+		if err != nil {
+			consumer.logMagdaPublishError("no se pudo leer el fiat propio para publicarlo en Magda", err, &lastError)
+			return
+		}
+		balances := make(map[string]decimal.Value, len(config.Markets))
+		for _, market := range config.Markets {
+			balances[market.Code] = decimalValueFromFloat(market.FiatBalance)
+		}
+		snapshot := fiatPublishSnapshot(balances)
+		if snapshot == consumer.lastPublishedFiat.Load() {
+			return
+		}
+		if err := consumer.magda.PublishOwnFiat(ctx, balances, version, time.Now()); err != nil {
+			consumer.logMagdaPublishError("no se pudo publicar el fiat propio en Magda", err, &lastError)
+			return
+		}
+		if lastError != "" && consumer.logger != nil {
+			consumer.logger.Info("publicación del fiat propio en Magda recuperada")
+		}
+		lastError = ""
+		consumer.lastPublishedFiat.Store(snapshot)
+	}
+	publish()
+	ticker := time.NewTicker(fiatPublishEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-consumer.fiatWake:
+			publish()
+		case <-ticker.C:
+			publish()
+		}
+	}
+}
+
+func (consumer *hunterConsumer) logMagdaPublishError(message string, err error, last *string) {
+	if consumer == nil || consumer.logger == nil || err == nil {
+		return
+	}
+	text := err.Error()
+	if text == *last {
+		return
+	}
+	*last = text
+	consumer.logger.Warn(message, "error", err)
+}
+
+func fiatPublishSnapshot(balances map[string]decimal.Value) string {
+	keys := make([]string, 0, len(balances))
+	for coin := range balances {
+		keys = append(keys, coin)
+	}
+	sort.Strings(keys)
+	var builder strings.Builder
+	for _, coin := range keys {
+		builder.WriteString(coin)
+		builder.WriteByte('=')
+		builder.WriteString(balances[coin].Format(8))
+		builder.WriteByte(';')
+	}
+	return builder.String()
+}
+
+func (consumer *hunterConsumer) notifyMagda(ctx context.Context, text, key string) {
+	if consumer == nil {
+		return
+	}
+	if consumer.notifications != nil {
+		consumer.notifications.Enqueue(ctx, text, key)
+		return
+	}
+	if consumer.notifier != nil {
+		if err := consumer.notifier.Send(ctx, text, key); err != nil && consumer.logger != nil {
+			consumer.logger.Warn("no se pudo enviar la alerta de cobertura fiat", "error", err)
+		}
 	}
 }
 

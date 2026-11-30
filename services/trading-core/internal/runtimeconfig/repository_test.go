@@ -490,3 +490,45 @@ func TestRepositoryApplyManualFiatMovementComposesAndRejectsNegative(t *testing.
 		t.Fatalf("saldo tras vaciar = %+v err=%v", loaded.Markets[0].FiatBalance, err)
 	}
 }
+
+func TestRepositoryRecordsNegativeOperationAndCoverCreditIdempotently(t *testing.T) {
+	pool := repositorySetup(t)
+	repository := &runtimeconfig.Repository{Pool: pool}
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	if err := repository.Seed(ctx, validConfig(), now); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx,
+			`DELETE FROM shadow.fiat_ledger WHERE operation_uuid IN ('order-cover', 'partner-cover:order-cover')`); err != nil {
+			t.Errorf("limpieza del libro fiat: %v", err)
+		}
+	})
+
+	debit, err := repository.RecordOperationFiatResult(
+		ctx, "BTC_USD", "order-cover", "sell", 150, "paid", "prueba", now.UnixMilli())
+	if err != nil || !debit.Applied || debit.After != -50.5 {
+		t.Fatalf("débito = %+v err=%v", debit, err)
+	}
+	credit, err := repository.ApplyFiatMovementResult(ctx, runtimeconfig.FiatMovement{
+		Key: "partner-cover:order-cover", Coin: "BTC_USD", Direction: "credit",
+		Amount: 50.5, Source: "cobertura", At: now.UnixMilli(),
+	})
+	if err != nil || !credit.Applied || credit.After != 0 {
+		t.Fatalf("crédito = %+v err=%v", credit, err)
+	}
+	repeated, err := repository.ApplyFiatMovementResult(ctx, runtimeconfig.FiatMovement{
+		Key: "partner-cover:order-cover", Coin: "BTC_USD", Direction: "credit",
+		Amount: 50.5, Source: "cobertura", At: now.UnixMilli(),
+	})
+	if err != nil || repeated.Applied {
+		t.Fatalf("crédito repetido = %+v err=%v", repeated, err)
+	}
+	loaded, _, err := repository.Load(ctx)
+	if err != nil || loaded.Markets[0].FiatBalance != 0 {
+		t.Fatalf("saldo final = %+v err=%v", loaded.Markets[0].FiatBalance, err)
+	}
+}

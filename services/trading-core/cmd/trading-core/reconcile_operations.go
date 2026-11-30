@@ -3,15 +3,18 @@ package main
 import (
 	"context"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/AGR55/QvaApp/services/shared/decimal"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/core"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/runtimeconfig"
 )
 
 type offerReader interface {
@@ -25,8 +28,12 @@ type localOperationStore interface {
 }
 
 type operationFiat interface {
-	RecordOperationFiat(ctx context.Context, coin, key, offerType string, receive float64, status, source string, now int64) (bool, error)
+	RecordOperationFiatResult(ctx context.Context, coin, key, offerType string, receive float64, status, source string, now int64) (runtimeconfig.FiatMovementResult, error)
 	ReverseOperationFiat(ctx context.Context, coin, key, offerType string, receive float64, source string, now int64) (bool, error)
+}
+
+type fiatCoverer interface {
+	Cover(ctx context.Context, operationID, coin string, missing decimal.Value, reason string)
 }
 
 type operationExclusionStore interface {
@@ -34,14 +41,16 @@ type operationExclusionStore interface {
 }
 
 type operationReconciler struct {
-	pool       *pgxpool.Pool
-	reader     offerReader
-	repo       operationTransitioner
-	localOps   localOperationStore
-	fiat       operationFiat
-	exclusions operationExclusionStore
-	logger     *slog.Logger
-	now        func() time.Time
+	pool           *pgxpool.Pool
+	reader         offerReader
+	repo           operationTransitioner
+	localOps       localOperationStore
+	fiat           operationFiat
+	coverage       fiatCoverer
+	runtimeRefresh func()
+	exclusions     operationExclusionStore
+	logger         *slog.Logger
+	now            func() time.Time
 
 	// stale guarda, por operación confirmada que sigue sin cerrarse en QvaPay,
 	// cuándo toca volver a leerla. Se duplica el intervalo en cada lectura.
@@ -245,20 +254,26 @@ func (reconciler *operationReconciler) reconcileOne(
 				}
 			}
 			var fiatErr error
+			var fiatResult runtimeconfig.FiatMovementResult
+			fiatChanged := false
 			switch {
 			case local.OfferType == "sell" && (normalized == "paid" || normalized == "completed"):
-				_, fiatErr = reconciler.fiat.RecordOperationFiat(
+				fiatResult, fiatErr = reconciler.fiat.RecordOperationFiatResult(
 					ctx, local.Coin, key, "sell", fiatReceive, normalized,
 					"Conciliación QvaPay", now)
+				fiatChanged = fiatResult.Applied
 			case local.OfferType == "buy" && normalized == "completed":
-				_, fiatErr = reconciler.fiat.RecordOperationFiat(
+				fiatResult, fiatErr = reconciler.fiat.RecordOperationFiatResult(
 					ctx, local.Coin, key, "buy", fiatReceive, normalized,
 					"Conciliación QvaPay", now)
+				fiatChanged = fiatResult.Applied
 			case local.OfferType == "sell" && local.State == "paid" &&
 				(normalized == "open" || normalized == "cancelled" || normalized == "canceled" || normalized == "rejected"):
-				_, fiatErr = reconciler.fiat.ReverseOperationFiat(
+				var reversed bool
+				reversed, fiatErr = reconciler.fiat.ReverseOperationFiat(
 					ctx, local.Coin, key, "sell", fiatReceive,
 					"Reversión por cancelación QvaPay", now)
+				fiatChanged = reversed
 			}
 			if fiatErr != nil {
 				if reconciler.logger != nil {
@@ -266,6 +281,24 @@ func (reconciler *operationReconciler) reconcileOne(
 						"operation_id", operationID, "error", fiatErr)
 				}
 				return
+			}
+			if fiatChanged && reconciler.runtimeRefresh != nil {
+				// El siguiente evento debe ver el fiat propio ya debitado; no
+				// esperamos al refresco periódico de 10 s.
+				reconciler.runtimeRefresh()
+			}
+			if fiatResult.Applied && fiatResult.After < 0 {
+				missing, parseErr := decimal.Parse(strconv.FormatFloat(-fiatResult.After, 'f', -1, 64))
+				if parseErr == nil && missing.Sign() > 0 {
+					if reconciler.coverage != nil {
+						reconciler.coverage.Cover(ctx, key, local.Coin, missing,
+							"Cobertura de fiat de la pareja")
+					} else if reconciler.logger != nil {
+						reconciler.logger.Warn("fiat propio negativo sin puente Magda",
+							"operation_id", operationID, "coin", local.Coin,
+							"after", fiatResult.After)
+					}
+				}
 			}
 		}
 		if found {

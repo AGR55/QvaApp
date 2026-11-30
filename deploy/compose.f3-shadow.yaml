@@ -64,6 +64,7 @@ services:
       CORE_CONFIG_FILE: /config/core-config.json
     volumes:
       - ${F3_CORE_CONFIG_FILE:-../data/core-config.json}:/config/core-config.json:ro
+      - /run/magda-bot:/run/magda-bot:ro
       - qvaapply-f3-shadow-pg_socket:/var/run/postgresql:ro
     ports:
       # Solo loopback: no se publica en el firewall ni en Nginx.

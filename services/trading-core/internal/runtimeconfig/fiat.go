@@ -47,6 +47,15 @@ func (repository *Repository) ApplyFiatMovement(
 	return result.Applied, err
 }
 
+// ApplyFiatMovementResult es como ApplyFiatMovement pero devuelve el saldo
+// resultante, necesario para detectar y cubrir un faltante de la pareja.
+func (repository *Repository) ApplyFiatMovementResult(
+	ctx context.Context,
+	movement FiatMovement,
+) (FiatMovementResult, error) {
+	return repository.applyFiatMovement(ctx, movement, false)
+}
+
 // ApplyManualFiatMovement aplica un ajuste de operador. A diferencia de los
 // movimientos de una orden, rechaza el débito si dejaría el saldo negativo.
 func (repository *Repository) ApplyManualFiatMovement(
@@ -200,18 +209,33 @@ func (repository *Repository) RecordOperationFiat(
 	status, source string,
 	now int64,
 ) (bool, error) {
+	result, err := repository.RecordOperationFiatResult(
+		ctx, coin, key, offerType, receive, status, source, now,
+	)
+	return result.Applied, err
+}
+
+// RecordOperationFiatResult es la variante que necesita la cobertura: además
+// de si aplicó el movimiento, devuelve el saldo resultante del mercado.
+func (repository *Repository) RecordOperationFiatResult(
+	ctx context.Context,
+	coin, key, offerType string,
+	receive float64,
+	status, source string,
+	now int64,
+) (FiatMovementResult, error) {
 	fee, err := repository.marketFee(ctx, coin)
 	if err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	direction, amount, ok := operationFiatMovement(offerType, status, receive, fee)
 	if !ok {
-		return false, nil
+		return FiatMovementResult{}, nil
 	}
-	return repository.ApplyFiatMovement(ctx, FiatMovement{
+	return repository.applyFiatMovement(ctx, FiatMovement{
 		Key: key, Coin: coin, Direction: direction, Amount: amount,
 		Source: source, At: now,
-	})
+	}, false)
 }
 
 // ReverseOperationFiat revierte un débito previo (cancelación tras pago).

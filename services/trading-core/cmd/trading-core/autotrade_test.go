@@ -15,6 +15,7 @@ import (
 	"github.com/AGR55/QvaApp/services/trading-core/internal/domain/riskpolicy"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/runtimeconfig"
 )
 
 type fakeOperationRepo struct {
@@ -351,18 +352,19 @@ type fakeOperationFiat struct {
 	lastKey    string
 	lastType   string
 	lastAmount float64
+	after      float64
 }
 
-func (fake *fakeOperationFiat) RecordOperationFiat(
+func (fake *fakeOperationFiat) RecordOperationFiatResult(
 	_ context.Context, _, key, offerType string, receive float64, _, _ string, _ int64,
-) (bool, error) {
+) (runtimeconfig.FiatMovementResult, error) {
 	fake.lastKey, fake.lastType, fake.lastAmount = key, offerType, receive
 	if offerType == "sell" {
 		fake.debits++
 	} else {
 		fake.credits++
 	}
-	return true, nil
+	return runtimeconfig.FiatMovementResult{Applied: true, After: fake.after}, nil
 }
 
 func (fake *fakeOperationFiat) ReverseOperationFiat(

@@ -111,6 +111,19 @@ func (consumer *hunterConsumer) reloadRuntime(ctx context.Context, now time.Time
 	}
 }
 
+// invalidateRuntime fuerza a que el próximo consume (o el bucle de refresco)
+// vuelva a leer la configuración. Se usa tras mover fiat propio o cubrirlo.
+func (consumer *hunterConsumer) invalidateRuntime() {
+	if consumer == nil {
+		return
+	}
+	consumer.runtimeAt.Store(0)
+	select {
+	case consumer.fiatWake <- struct{}{}:
+	default:
+	}
+}
+
 // applyConfig publica un snapshot nuevo y deja de depender del archivo.
 func (consumer *hunterConsumer) applyConfig(config core.Config) {
 	consumer.configMu.Lock()

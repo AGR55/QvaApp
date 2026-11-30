@@ -153,6 +153,16 @@ type Result struct {
 	Checks  []riskpolicy.Check
 }
 
+// FiatAvailable devuelve el fiat del mercado. Un saldo propio negativo se
+// trata como cero para el riesgo; el puente de Magda lo suma antes de decidir.
+func (config Config) FiatAvailable(coin string) decimal.Value {
+	value := config.Fiat[coin]
+	if value.Sign() < 0 {
+		return decimal.Zero()
+	}
+	return value
+}
+
 // Decide evalúa riesgo con el snapshot del core. No ejecuta mutaciones.
 func Decide(event Event, config Config, qusdBalance decimal.Value, nowMS int64) (Result, error) {
 	if event.Amount.Sign() <= 0 || event.Rate.Sign() <= 0 {
@@ -223,10 +233,7 @@ func Decide(event Event, config Config, qusdBalance decimal.Value, nowMS int64) 
 	}
 	// Un saldo declarado puede quedar negativo tras regularizar pagos
 	// históricos. Para el riesgo eso significa cero disponible, no un error.
-	fiatAvailable := config.Fiat[event.Coin]
-	if fiatAvailable.Sign() < 0 {
-		fiatAvailable = decimal.Zero()
-	}
+	fiatAvailable := config.FiatAvailable(event.Coin)
 	context := riskpolicy.Context{
 		Now: now,
 		Opportunity: riskpolicy.Opportunity{

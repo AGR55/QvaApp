@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/AGR55/QvaApp/services/trading-core/internal/magda"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/shadow"
 )
@@ -122,6 +124,20 @@ func run(logger *slog.Logger) error {
 			shadowStats = postgres.NewShadowRepository(pool).Stats
 			if envOrDefault("HUNTER_EVENTS_CONSUMER", "true") != "false" {
 				consumer = newHunterConsumer(pool, logger)
+				bridgeConfig, bridgeErr := magda.ConfigFromEnv(os.Getenv)
+				switch {
+				case bridgeErr != nil:
+					logger.Warn("puente fiat Magda deshabilitado por configuración inválida", "error", bridgeErr)
+				case !bridgeConfig.Enabled():
+					logger.Warn("puente fiat Magda deshabilitado: falta MAGDA_BRIDGE_TOKEN")
+				default:
+					bridge := magda.NewBridge(bridgeConfig, logger)
+					consumer.SetMagdaBridge(bridge)
+					logger.Info("puente fiat Magda habilitado",
+						"socket", bridgeConfig.Socket,
+						"poll_ms", bridgeConfig.PollInterval.Milliseconds(),
+						"stale_ms", bridgeConfig.StaleAfter.Milliseconds())
+				}
 				go consumer.run(ctx)
 				logger.Info("consumidor hunter_events iniciado", "worker", consumer.worker)
 			}
@@ -336,6 +352,71 @@ func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, "# HELP trading_core_notification_send_ms_total Tiempo acumulado de envío (ms).\n")
 			fmt.Fprintf(w, "# TYPE trading_core_notification_send_ms_total counter\n")
 			fmt.Fprintf(w, "trading_core_notification_send_ms_total %d\n", notifications.sendMS.Load())
+		}
+		if bridge := a.consumer.magda; bridge != nil {
+			stats := bridge.Stats(time.Now())
+			fmt.Fprintf(w, "# HELP trading_core_magda_bridge_up Puente fiat Magda con caché fresca.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_bridge_up gauge\n")
+			up := 0
+			if stats.Up {
+				up = 1
+			}
+			fmt.Fprintf(w, "trading_core_magda_bridge_up %d\n", up)
+			fmt.Fprintf(w, "# HELP trading_core_magda_last_success_timestamp_seconds Última lectura correcta del puente (Unix).\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_last_success_timestamp_seconds gauge\n")
+			lastSuccess := int64(0)
+			if !stats.LastSuccess.IsZero() {
+				lastSuccess = stats.LastSuccess.Unix()
+			}
+			fmt.Fprintf(w, "trading_core_magda_last_success_timestamp_seconds %d\n", lastSuccess)
+			fmt.Fprintf(w, "# HELP trading_core_magda_cache_age_seconds Antigüedad de la última lectura correcta.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_cache_age_seconds gauge\n")
+			fmt.Fprintf(w, "trading_core_magda_cache_age_seconds %.3f\n", stats.CacheAge.Seconds())
+			fmt.Fprintf(w, "# HELP trading_core_magda_poll_failures_total Fallos leyendo el puente fiat.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_poll_failures_total counter\n")
+			fmt.Fprintf(w, "trading_core_magda_poll_failures_total %d\n", stats.PollFailures)
+			fmt.Fprintf(w, "# HELP trading_core_magda_publish_failures_total Fallos publicando el fiat propio.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_publish_failures_total counter\n")
+			fmt.Fprintf(w, "trading_core_magda_publish_failures_total %d\n", stats.PublishFailures)
+			fmt.Fprintf(w, "# HELP trading_core_magda_poll_error Última lectura del puente falló.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_poll_error gauge\n")
+			errValue := 0
+			if stats.LastError != "" {
+				errValue = 1
+			}
+			fmt.Fprintf(w, "trading_core_magda_poll_error %d\n", errValue)
+			coins := make([]string, 0, len(stats.Balances))
+			for coin := range stats.Balances {
+				coins = append(coins, coin)
+			}
+			sort.Strings(coins)
+			fmt.Fprintf(w, "# HELP trading_core_magda_partner_fiat Fiat de la pareja usado en la decisión.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_partner_fiat gauge\n")
+			for _, coin := range coins {
+				fmt.Fprintf(w, "trading_core_magda_partner_fiat{coin=%q} %s\n", coin,
+					stats.Balances[coin].Value.Format(8))
+			}
+			fmt.Fprintf(w, "# HELP trading_core_magda_partner_updated_timestamp_seconds Fecha del partner en Magda (Unix).\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_partner_updated_timestamp_seconds gauge\n")
+			for _, coin := range coins {
+				updated := int64(0)
+				if !stats.Balances[coin].UpdatedAt.IsZero() {
+					updated = stats.Balances[coin].UpdatedAt.Unix()
+				}
+				fmt.Fprintf(w, "trading_core_magda_partner_updated_timestamp_seconds{coin=%q} %d\n", coin, updated)
+			}
+		}
+		if coverer := a.consumer.coverer; coverer != nil {
+			stats := coverer.Stats()
+			fmt.Fprintf(w, "# HELP trading_core_magda_cover_applied_total Coberturas fiat de Magda completadas.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_cover_applied_total counter\n")
+			fmt.Fprintf(w, "trading_core_magda_cover_applied_total %d\n", stats.Applied)
+			fmt.Fprintf(w, "# HELP trading_core_magda_cover_rejected_total Intentos de cobertura rechazados por Magda.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_cover_rejected_total counter\n")
+			fmt.Fprintf(w, "trading_core_magda_cover_rejected_total %d\n", stats.Rejected)
+			fmt.Fprintf(w, "# HELP trading_core_magda_cover_pending Coberturas fiat pendientes de reintento.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_magda_cover_pending gauge\n")
+			fmt.Fprintf(w, "trading_core_magda_cover_pending %d\n", stats.Pending)
 		}
 	}
 	fmt.Fprintf(w, "# HELP trading_core_shadow_stats_error Error consultando estadísticas shadow.\n")
