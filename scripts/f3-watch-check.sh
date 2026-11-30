@@ -14,7 +14,8 @@ warn() { echo "[WARN] $*"; warnings=$((warnings + 1)); }
 fail() { echo "[FAIL] $*"; failures=$((failures + 1)); }
 
 echo "== identidad y banderas"
-status=$(docker inspect -f '{{.State.Status}}' qvaapply 2>/dev/null || echo missing)
+status=$(docker inspect -f '{{.State.Status}}' qvaapply 2>/dev/null | tr -d '[:space:]')
+status=${status:-missing}
 if [[ "$status" == "exited" || "$status" == "missing" ]]; then
   pass "TS detenido (${status})"
 else
