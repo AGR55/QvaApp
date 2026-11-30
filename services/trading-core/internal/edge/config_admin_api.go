@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -22,6 +23,7 @@ const (
 	configAdminHuntingPath    = "/api/hunting"
 	configAdminStrategyPath   = "/api/strategy"
 	configAdminControlPath    = "/api/control"
+	configAdminFiatPath       = "/api/fiat-adjust"
 	configAdminMaxBodyBytes   = 2 << 20
 	configAdminMaxReasonRunes = 500
 )
@@ -39,6 +41,12 @@ type SettingStore interface {
 	PutSetting(ctx context.Context, key string, value []byte, now int64) error
 }
 
+// ManualFiatStore aplica un ajuste de saldo con idempotencia y sin pisar los
+// movimientos concurrentes de las operaciones.
+type ManualFiatStore interface {
+	ApplyManualFiatMovement(ctx context.Context, movement runtimeconfig.FiatMovement) (runtimeconfig.FiatMovementResult, error)
+}
+
 // ConfigAdminAPI expone la configuración completa y sus mutaciones desde la web.
 // Las lecturas exigen cookie de sesión; las escrituras exigen además CSRF y un
 // Origin idéntico a TrustedOrigin.
@@ -46,6 +54,7 @@ type ConfigAdminAPI struct {
 	Sessions      *SessionManager
 	Config        AdminConfigStore
 	Settings      SettingStore
+	Fiat          ManualFiatStore
 	TrustedOrigin string
 	Now           func() time.Time
 }
@@ -93,12 +102,19 @@ type configAdminControlRequest struct {
 	EmergencyStop *bool `json:"emergencyStop"`
 }
 
+type configAdminFiatRequest struct {
+	Coin           string  `json:"coin"`
+	Delta          float64 `json:"delta"`
+	IdempotencyKey string  `json:"idempotencyKey"`
+	Reason         string  `json:"reason"`
+}
+
 func (api *ConfigAdminAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
 	switch r.URL.Path {
 	case configAdminPath, configAdminRevisionsPath, configAdminHuntingPath,
-		configAdminStrategyPath, configAdminControlPath:
+		configAdminStrategyPath, configAdminControlPath, configAdminFiatPath:
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]string{"status": "not_found"})
 		return
@@ -123,6 +139,15 @@ func (api *ConfigAdminAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", http.MethodPut)
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"status": "method_not_allowed"})
 		}
+		return
+	}
+	if r.URL.Path == configAdminFiatPath {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"status": "method_not_allowed"})
+			return
+		}
+		api.adjustFiat(w, r)
 		return
 	}
 	if r.Method != http.MethodPut {
@@ -382,6 +407,75 @@ func (api *ConfigAdminAPI) loadForWrite(w http.ResponseWriter, r *http.Request) 
 	}
 	_ = version
 	return config, version, true
+}
+
+// adjustFiat aplica un movimiento manual de saldo con una clave idempotente.
+// El repositorio bloquea la fila de configuración, así que el ajuste se compone
+// con una venta o compra que esté confirmándose en ese momento.
+func (api *ConfigAdminAPI) adjustFiat(w http.ResponseWriter, r *http.Request) {
+	if api.Fiat == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "El libro fiat no está habilitado."})
+		return
+	}
+	var body configAdminFiatRequest
+	if !decodeConfigBody(w, r, &body) {
+		return
+	}
+	coin := strings.ToUpper(strings.TrimSpace(body.Coin))
+	if coin == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Falta el mercado."})
+		return
+	}
+	if body.Delta == 0 || math.IsNaN(body.Delta) || math.IsInf(body.Delta, 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "El ajuste debe ser distinto de cero."})
+		return
+	}
+	key := strings.TrimSpace(body.IdempotencyKey)
+	if key == "" || len([]rune(key)) > 200 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Falta una clave idempotente válida."})
+		return
+	}
+	reason := strings.TrimSpace(body.Reason)
+	if reason == "" {
+		reason = "Ajuste manual de fiat"
+	}
+	if len([]rune(reason)) > configAdminMaxReasonRunes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "El motivo es demasiado largo."})
+		return
+	}
+	direction, amount := "credit", body.Delta
+	if body.Delta < 0 {
+		direction, amount = "debit", -body.Delta
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	result, err := api.Fiat.ApplyManualFiatMovement(ctx, runtimeconfig.FiatMovement{
+		Key: "manual:" + key, Coin: coin, Direction: direction, Amount: amount,
+		Source: reason, At: api.now().UnixMilli(),
+	})
+	switch {
+	case errors.Is(err, runtimeconfig.ErrFiatInsufficient):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "El saldo quedaría negativo; no se aplicó el ajuste.",
+			"data": map[string]any{
+				"coin": coin, "currency": result.Currency,
+				"before": result.Before, "after": result.After,
+				"delta": body.Delta, "applied": false,
+			},
+		})
+		return
+	case errors.Is(err, runtimeconfig.ErrFiatMarketNotFound):
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Mercado no configurado: " + coin})
+		return
+	case err != nil:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "No se pudo aplicar el ajuste fiat."})
+		return
+	}
+	writeJSON(w, http.StatusOK, configAdminEnvelope{Data: map[string]any{
+		"coin": coin, "currency": result.Currency,
+		"before": result.Before, "after": result.After,
+		"delta": body.Delta, "applied": result.Applied,
+	}})
 }
 
 func (api *ConfigAdminAPI) persistConfig(w http.ResponseWriter, r *http.Request, config runtimeconfig.Config, reason string) {

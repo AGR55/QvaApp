@@ -280,7 +280,7 @@ func (runtime *telegramRuntime) dispatch(ctx context.Context, command notifier.C
 	case "setfee":
 		return runtime.setMarketNumber(ctx, args, "sellFeePercent", "comisión %")
 	case "fiat":
-		return runtime.setMarketNumber(ctx, args, "fiatBalance", "saldo fiat")
+		return runtime.adjustFiatCommand(ctx, args)
 	case "paid":
 		return runtime.operationAction(ctx, "paid", args)
 	case "received":
@@ -348,7 +348,7 @@ Configuración:
 /setlimit MERCADO QUSD
 /setmin MERCADO QUSD
 /setfee MERCADO PORCENTAJE
-/fiat MERCADO IMPORTE
+/fiat MERCADO IMPORTE|±AJUSTE
 
 Operaciones:
 /paid UUID REFERENCIA

@@ -300,6 +300,7 @@ func run(logger *slog.Logger) error {
 					Sessions:      manager,
 					Config:        &runtimeconfig.Repository{Pool: writePool},
 					Settings:      &edge.PostgresReaderStore{Pool: writePool},
+					Fiat:          &runtimeconfig.Repository{Pool: writePool},
 					TrustedOrigin: cfg.TrustedOrigin,
 				}
 				if cfg.EncryptionKey != "" {
@@ -468,7 +469,7 @@ func run(logger *slog.Logger) error {
 		if configAdmin != nil {
 			switch r.URL.Path {
 			case "/api/config", "/api/config-revisions", "/api/hunting",
-				"/api/strategy", "/api/control":
+				"/api/strategy", "/api/control", "/api/fiat-adjust":
 				configAdmin.ServeHTTP(w, r)
 				return
 			}
@@ -485,7 +486,8 @@ func run(logger *slog.Logger) error {
 			webExtras.ServeHTTP(w, r)
 			return
 		}
-		if configAdmin == nil && (r.URL.Path == "/api/config" || r.URL.Path == "/api/config-revisions") {
+		if configAdmin == nil && (r.URL.Path == "/api/config" || r.URL.Path == "/api/config-revisions" ||
+			r.URL.Path == "/api/fiat-adjust") {
 			writeEdgeUnavailable(w)
 			return
 		}

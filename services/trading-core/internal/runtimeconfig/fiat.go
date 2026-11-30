@@ -5,7 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
+)
+
+var (
+	// ErrFiatInsufficient impide que un ajuste manual deje el saldo negativo.
+	ErrFiatInsufficient = errors.New("runtimeconfig: saldo fiat insuficiente")
+	// ErrFiatMarketNotFound identifica un mercado inexistente en el runtime.
+	ErrFiatMarketNotFound = errors.New("runtimeconfig: mercado fiat no configurado")
 )
 
 // FiatMovement es un débito o crédito fiat idempotente. Key suele ser el UUID
@@ -20,22 +28,49 @@ type FiatMovement struct {
 	At        int64
 }
 
+// FiatMovementResult describe el efecto de un movimiento manual. Applied es
+// false si la clave idempotente ya estaba registrada.
+type FiatMovementResult struct {
+	Applied  bool
+	Before   float64
+	After    float64
+	Currency string
+}
+
 // ApplyFiatMovement registra el movimiento y ajusta fiatBalance del mercado en
 // una sola transacción. Devuelve false si la clave ya estaba registrada.
 func (repository *Repository) ApplyFiatMovement(
 	ctx context.Context,
 	movement FiatMovement,
 ) (bool, error) {
+	result, err := repository.applyFiatMovement(ctx, movement, false)
+	return result.Applied, err
+}
+
+// ApplyManualFiatMovement aplica un ajuste de operador. A diferencia de los
+// movimientos de una orden, rechaza el débito si dejaría el saldo negativo.
+func (repository *Repository) ApplyManualFiatMovement(
+	ctx context.Context,
+	movement FiatMovement,
+) (FiatMovementResult, error) {
+	return repository.applyFiatMovement(ctx, movement, true)
+}
+
+func (repository *Repository) applyFiatMovement(
+	ctx context.Context,
+	movement FiatMovement,
+	rejectNegative bool,
+) (FiatMovementResult, error) {
 	if repository == nil || repository.Pool == nil {
-		return false, errors.New("runtimeconfig: repositorio sin pool")
+		return FiatMovementResult{}, errors.New("runtimeconfig: repositorio sin pool")
 	}
 	if err := validateFiatMovement(movement); err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 
 	tx, err := repository.Pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // el rollback tras commit es inocuo
 
@@ -48,10 +83,10 @@ func (repository *Repository) ApplyFiatMovement(
 		truncate(movement.Source, MaxReasonLength), movement.At,
 	)
 	if err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	if tag.RowsAffected() == 0 {
-		return false, nil
+		return FiatMovementResult{}, nil
 	}
 
 	var (
@@ -62,18 +97,37 @@ func (repository *Repository) ApplyFiatMovement(
 		SELECT config_json, version FROM shadow.runtime_config WHERE id = 1 FOR UPDATE`,
 	).Scan(&payload, &version)
 	if err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	var config Config
 	if err := json.Unmarshal(payload, &config); err != nil {
-		return false, fmt.Errorf("runtimeconfig: configuración ilegible: %w", err)
+		return FiatMovementResult{}, fmt.Errorf("runtimeconfig: configuración ilegible: %w", err)
 	}
-	if err := AdjustFiatBalance(&config, movement.Coin, movement.Direction, movement.Amount); err != nil {
-		return false, err
+	before, after, currency, err := adjustFiatBalance(
+		&config, movement.Coin, movement.Direction, movement.Amount,
+	)
+	result := FiatMovementResult{Before: before, After: after, Currency: currency}
+	if err != nil {
+		return FiatMovementResult{}, err
+	}
+	if rejectNegative && after < 0 {
+		if after > -1e-9 {
+			// El redondeo de coma flotante puede dejar un residuo negativo al
+			// vaciar exactamente el saldo. Se normaliza a cero.
+			after = 0
+			result.After = 0
+			for index := range config.Markets {
+				if config.Markets[index].Code == movement.Coin {
+					config.Markets[index].FiatBalance = 0
+				}
+			}
+		} else {
+			return result, ErrFiatInsufficient
+		}
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	version++
 	if _, err := tx.Exec(ctx, `
@@ -83,7 +137,7 @@ func (repository *Repository) ApplyFiatMovement(
 		WHERE id = 1`,
 		string(encoded), version, movement.Source, movement.At,
 	); err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO shadow.runtime_config_revisions
@@ -91,35 +145,50 @@ func (repository *Repository) ApplyFiatMovement(
 		VALUES ($1, $2::jsonb, $3, 'fiat-ledger', $4)`,
 		version, string(encoded), movement.Source, movement.At,
 	); err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return FiatMovementResult{}, err
 	}
-	return true, nil
+	result.Applied = true
+	return result, nil
 }
 
 // AdjustFiatBalance aplica el movimiento al mercado correspondiente.
 func AdjustFiatBalance(config *Config, coin, direction string, amount float64) error {
+	_, _, _, err := adjustFiatBalance(config, coin, direction, amount)
+	return err
+}
+
+func adjustFiatBalance(
+	config *Config,
+	coin, direction string,
+	amount float64,
+) (before, after float64, currency string, err error) {
 	if config == nil {
-		return errors.New("configuración vacía")
+		return 0, 0, "", errors.New("configuración vacía")
+	}
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return 0, 0, "", fmt.Errorf("importe fiat inválido: %v", amount)
 	}
 	for index := range config.Markets {
 		market := &config.Markets[index]
 		if market.Code != coin {
 			continue
 		}
+		before = market.FiatBalance
 		switch direction {
 		case "debit":
-			market.FiatBalance -= amount
+			after = before - amount
 		case "credit":
-			market.FiatBalance += amount
+			after = before + amount
 		default:
-			return fmt.Errorf("dirección fiat inválida: %q", direction)
+			return 0, 0, "", fmt.Errorf("dirección fiat inválida: %q", direction)
 		}
-		return nil
+		market.FiatBalance = after
+		return before, after, market.Currency, nil
 	}
-	return fmt.Errorf("mercado %q no configurado para movimiento fiat", coin)
+	return 0, 0, "", fmt.Errorf("%w: %s", ErrFiatMarketNotFound, coin)
 }
 
 // RecordOperationFiat registra el movimiento que corresponde al estado remoto
@@ -208,7 +277,7 @@ func validateFiatMovement(movement FiatMovement) error {
 	if movement.Direction != "debit" && movement.Direction != "credit" {
 		return fmt.Errorf("dirección fiat inválida: %q", movement.Direction)
 	}
-	if movement.Amount <= 0 {
+	if movement.Amount <= 0 || math.IsNaN(movement.Amount) || math.IsInf(movement.Amount, 0) {
 		return fmt.Errorf("importe fiat inválido: %v", movement.Amount)
 	}
 	if movement.At <= 0 {

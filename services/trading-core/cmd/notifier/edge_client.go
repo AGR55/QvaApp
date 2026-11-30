@@ -119,6 +119,12 @@ func (client *edgeClient) do(
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			message := strings.TrimSpace(string(raw))
+			var payload struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(raw, &payload) == nil && strings.TrimSpace(payload.Error) != "" {
+				message = strings.TrimSpace(payload.Error)
+			}
 			if len(message) > 300 {
 				message = message[:300]
 			}
@@ -150,6 +156,16 @@ func (client *edgeClient) dashboard(ctx context.Context) (map[string]any, error)
 
 func (client *edgeClient) config(ctx context.Context) (map[string]any, error) {
 	return client.data(ctx, "/api/config")
+}
+
+func (client *edgeClient) adjustFiat(ctx context.Context, body map[string]any) (map[string]any, error) {
+	var envelope struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := client.do(ctx, http.MethodPost, "/api/fiat-adjust", body, &envelope); err != nil {
+		return nil, err
+	}
+	return envelope.Data, nil
 }
 
 func (client *edgeClient) logs(ctx context.Context) ([]any, error) {

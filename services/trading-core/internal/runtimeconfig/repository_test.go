@@ -413,3 +413,80 @@ func assertConfigEqual(t *testing.T, got, want runtimeconfig.Config) {
 		t.Fatalf("config = %+v, quiero %+v", got, want)
 	}
 }
+
+func TestRepositoryApplyManualFiatMovementComposesAndRejectsNegative(t *testing.T) {
+	pool := repositorySetup(t)
+	repository := &runtimeconfig.Repository{Pool: pool}
+	ctx := context.Background()
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(cleanupCtx,
+			`DELETE FROM shadow.fiat_ledger WHERE operation_uuid LIKE 'manual:runtimeconfig-test-%'`); err != nil {
+			t.Errorf("limpieza del libro fiat: %v", err)
+		}
+	})
+	now := time.UnixMilli(1_700_000_000_000)
+	if err := repository.Seed(ctx, validConfig(), now); err != nil {
+		t.Fatal(err)
+	}
+
+	credit, err := repository.ApplyManualFiatMovement(ctx, runtimeconfig.FiatMovement{
+		Key: "manual:runtimeconfig-test-credit", Coin: "BTC_USD",
+		Direction: "credit", Amount: 300, Source: "ingreso externo", At: now.UnixMilli(),
+	})
+	if err != nil || !credit.Applied {
+		t.Fatalf("crédito = %+v err=%v", credit, err)
+	}
+	if credit.Before != 100 || credit.After != 400 || credit.Currency != "USD" {
+		t.Fatalf("crédito = %+v", credit)
+	}
+	loaded, _, err := repository.Load(ctx)
+	if err != nil || loaded.Markets[0].FiatBalance != 400 {
+		t.Fatalf("saldo tras crédito = %+v err=%v", loaded.Markets[0].FiatBalance, err)
+	}
+
+	repeated, err := repository.ApplyManualFiatMovement(ctx, runtimeconfig.FiatMovement{
+		Key: "manual:runtimeconfig-test-credit", Coin: "BTC_USD",
+		Direction: "credit", Amount: 300, Source: "ingreso externo", At: now.UnixMilli(),
+	})
+	if err != nil || repeated.Applied {
+		t.Fatalf("reintento = %+v err=%v", repeated, err)
+	}
+	loaded, _, err = repository.Load(ctx)
+	if err != nil || loaded.Markets[0].FiatBalance != 400 {
+		t.Fatalf("el reintento alteró el saldo = %+v err=%v", loaded.Markets[0].FiatBalance, err)
+	}
+
+	debit, err := repository.ApplyManualFiatMovement(ctx, runtimeconfig.FiatMovement{
+		Key: "manual:runtimeconfig-test-debit", Coin: "BTC_USD",
+		Direction: "debit", Amount: 500, Source: "gasto externo", At: now.UnixMilli(),
+	})
+	if !errors.Is(err, runtimeconfig.ErrFiatInsufficient) || debit.Before != 400 || debit.After != -100 {
+		t.Fatalf("débito insuficiente = %+v err=%v", debit, err)
+	}
+	loaded, _, err = repository.Load(ctx)
+	if err != nil || loaded.Markets[0].FiatBalance != 400 {
+		t.Fatalf("el débito rechazado alteró el saldo = %+v err=%v", loaded.Markets[0].FiatBalance, err)
+	}
+	var ledger int
+	if err := pool.QueryRow(ctx,
+		`SELECT COUNT(*) FROM shadow.fiat_ledger WHERE operation_uuid = 'manual:runtimeconfig-test-debit'`).Scan(&ledger); err != nil {
+		t.Fatal(err)
+	}
+	if ledger != 0 {
+		t.Fatalf("el débito rechazado dejó %d fila(s) en el libro", ledger)
+	}
+
+	exact, err := repository.ApplyManualFiatMovement(ctx, runtimeconfig.FiatMovement{
+		Key: "manual:runtimeconfig-test-zero", Coin: "BTC_USD",
+		Direction: "debit", Amount: 400, Source: "vaciar saldo", At: now.UnixMilli(),
+	})
+	if err != nil || !exact.Applied || exact.After != 0 {
+		t.Fatalf("vaciar saldo = %+v err=%v", exact, err)
+	}
+	loaded, _, err = repository.Load(ctx)
+	if err != nil || loaded.Markets[0].FiatBalance != 0 {
+		t.Fatalf("saldo tras vaciar = %+v err=%v", loaded.Markets[0].FiatBalance, err)
+	}
+}

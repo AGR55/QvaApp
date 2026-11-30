@@ -41,6 +41,17 @@ func (store *fakeAdminConfigStore) Revisions(context.Context, int) ([]runtimecon
 	return store.revisions, nil
 }
 
+type fakeManualFiatStore struct {
+	result    runtimeconfig.FiatMovementResult
+	err       error
+	movements []runtimeconfig.FiatMovement
+}
+
+func (store *fakeManualFiatStore) ApplyManualFiatMovement(_ context.Context, movement runtimeconfig.FiatMovement) (runtimeconfig.FiatMovementResult, error) {
+	store.movements = append(store.movements, movement)
+	return store.result, store.err
+}
+
 type fakeSettings map[string][]byte
 
 func (settings fakeSettings) GetSetting(_ context.Context, key string) ([]byte, bool, error) {
@@ -89,6 +100,9 @@ func newConfigAdminTestAPI(t *testing.T) (*ConfigAdminAPI, *fakeAdminConfigStore
 	settings := fakeSettings{}
 	api := &ConfigAdminAPI{
 		Sessions: manager, Config: store, Settings: settings,
+		Fiat: &fakeManualFiatStore{result: runtimeconfig.FiatMovementResult{
+			Applied: true, Before: 100, After: 400, Currency: "CUP",
+		}},
 		TrustedOrigin: "https://panel.example", Now: func() time.Time { return now },
 	}
 	return api, store, settings, &http.Cookie{Name: CookieName, Value: token}, csrf
@@ -230,4 +244,55 @@ func configAdminMarket(config runtimeconfig.Config, code string) *runtimeconfig.
 		}
 	}
 	return nil
+}
+
+func TestConfigAdminAPIAdjustFiatComposesAndRejectsNegative(t *testing.T) {
+	api, _, _, cookie, csrf := newConfigAdminTestAPI(t)
+	fiat := api.Fiat.(*fakeManualFiatStore)
+	body := `{"coin":"etecsa","delta":300,"idempotencyKey":"k1","reason":"ingreso externo"}`
+	recorder := configAdminDo(api, http.MethodPost, configAdminFiatPath, body, cookie, csrf, "https://panel.example")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d (cuerpo %q)", recorder.Code, recorder.Body.String())
+	}
+	if len(fiat.movements) != 1 {
+		t.Fatalf("movimientos = %d", len(fiat.movements))
+	}
+	movement := fiat.movements[0]
+	if movement.Key != "manual:k1" || movement.Coin != "ETECSA" ||
+		movement.Direction != "credit" || movement.Amount != 300 || movement.Source != "ingreso externo" {
+		t.Fatalf("movimiento = %+v", movement)
+	}
+	var payload struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Data["applied"] != true || payload.Data["after"] != float64(400) || payload.Data["currency"] != "CUP" {
+		t.Fatalf("respuesta = %#v", payload.Data)
+	}
+
+	fiat.result = runtimeconfig.FiatMovementResult{Before: 100, After: 10, Currency: "CUP"}
+	body = `{"coin":"ETECSA","delta":-90,"idempotencyKey":"k2","reason":"gasto"}`
+	recorder = configAdminDo(api, http.MethodPost, configAdminFiatPath, body, cookie, csrf, "https://panel.example")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("débito status = %d (cuerpo %q)", recorder.Code, recorder.Body.String())
+	}
+	if movement = fiat.movements[1]; movement.Direction != "debit" || movement.Amount != 90 {
+		t.Fatalf("débito = %+v", movement)
+	}
+
+	fiat.result = runtimeconfig.FiatMovementResult{Before: 10, After: -290, Currency: "CUP"}
+	fiat.err = runtimeconfig.ErrFiatInsufficient
+	body = `{"coin":"ETECSA","delta":-300,"idempotencyKey":"k3","reason":"gasto"}`
+	recorder = configAdminDo(api, http.MethodPost, configAdminFiatPath, body, cookie, csrf, "https://panel.example")
+	if recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), "negativo") {
+		t.Fatalf("insuficiente = %d %q", recorder.Code, recorder.Body.String())
+	}
+
+	fiat.err = nil
+	recorder = configAdminDo(api, http.MethodPost, configAdminFiatPath, body, cookie, "", "https://panel.example")
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("sin CSRF = %d", recorder.Code)
+	}
 }
