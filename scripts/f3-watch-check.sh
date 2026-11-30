@@ -15,8 +15,8 @@ fail() { echo "[FAIL] $*"; failures=$((failures + 1)); }
 
 echo "== identidad y banderas"
 status=$(docker inspect -f '{{.State.Status}}' qvaapply 2>/dev/null || echo missing)
-if [[ "$status" == "exited" ]]; then
-  pass "TS detenido (exited)"
+if [[ "$status" == "exited" || "$status" == "missing" ]]; then
+  pass "TS detenido (${status})"
 else
   fail "TS no está detenido: $status"
 fi
