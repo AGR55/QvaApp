@@ -16,11 +16,11 @@ import (
 // dentro de la misma transacción que el libro fiat, sin leer y reescribir la
 // configuración desde el bot.
 func (runtime *telegramRuntime) adjustFiatCommand(ctx context.Context, args []string) (string, notifier.InlineKeyboard) {
-	if len(args) != 2 {
-		return "Uso: /fiat MERCADO IMPORTE|+IMPORTE|-IMPORTE", mainMenu()
+	if len(args) < 2 {
+		return "Uso: /fiat MERCADO|NOMBRE IMPORTE|+IMPORTE|-IMPORTE", mainMenu()
 	}
-	code := strings.ToUpper(strings.TrimSpace(args[0]))
-	raw := strings.TrimSpace(args[1])
+	reference := strings.Join(args[:len(args)-1], " ")
+	raw := strings.TrimSpace(args[len(args)-1])
 	value, err := strconv.ParseFloat(strings.ReplaceAll(raw, ",", "."), 64)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return "❌ Importe inválido.", mainMenu()
@@ -30,17 +30,30 @@ func (runtime *telegramRuntime) adjustFiatCommand(ctx context.Context, args []st
 		if value < 0 {
 			return "❌ Importe inválido.", mainMenu()
 		}
-		return runtime.setMarketNumber(ctx, []string{code, raw}, "fiatBalance", "saldo fiat")
+		return runtime.setMarketNumber(ctx, args, "fiatBalance", "saldo fiat")
 	}
 	if value == 0 {
 		return "❌ El ajuste debe ser distinto de cero.", mainMenu()
+	}
+	config, err := runtime.edge.config(ctx)
+	if err != nil {
+		return "❌ " + err.Error(), mainMenu()
+	}
+	market, err := resolveMarketReference(config, reference)
+	if err != nil {
+		return "❌ " + err.Error(), mainMenu()
+	}
+	code := asString(market["code"])
+	label := asString(market["label"])
+	if strings.TrimSpace(label) == "" {
+		label = code
 	}
 
 	data, err := runtime.edge.adjustFiat(ctx, map[string]any{
 		"coin":           code,
 		"delta":          value,
 		"idempotencyKey": "tg-" + newRateToken(),
-		"reason":         fmt.Sprintf("Ajuste manual desde Telegram: /fiat %s %s", code, raw),
+		"reason":         fmt.Sprintf("Ajuste manual desde Telegram: /fiat %s %s", label, raw),
 	})
 	if err != nil {
 		return "❌ " + err.Error(), mainMenu()
@@ -56,6 +69,6 @@ func (runtime *telegramRuntime) adjustFiatCommand(ctx context.Context, args []st
 		sign = "-"
 	}
 	return fmt.Sprintf("✅ Saldo fiat ajustado · %s\n\nMovimiento: %s%s %s\nAntes: %s %s\nAhora: %s %s",
-		code, sign, money(math.Abs(value)), currency,
+		label, sign, money(math.Abs(value)), currency,
 		money(before), currency, money(after), currency), mainMenu()
 }

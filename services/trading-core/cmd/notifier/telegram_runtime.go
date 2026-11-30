@@ -348,7 +348,7 @@ Configuración:
 /setlimit MERCADO QUSD
 /setmin MERCADO QUSD
 /setfee MERCADO PORCENTAJE
-/fiat MERCADO IMPORTE|±AJUSTE
+/fiat MERCADO|NOMBRE IMPORTE|±AJUSTE
 
 Operaciones:
 /paid UUID REFERENCIA
@@ -1281,11 +1281,11 @@ func (runtime *telegramRuntime) setRate(ctx context.Context, args []string) (str
 }
 
 func (runtime *telegramRuntime) setMarketNumber(ctx context.Context, args []string, field, label string) (string, notifier.InlineKeyboard) {
-	if len(args) != 2 {
+	if len(args) < 2 {
 		return fmt.Sprintf("Uso: /%s MERCADO IMPORTE", strings.ToLower(label)), mainMenu()
 	}
-	code := strings.ToUpper(strings.TrimSpace(args[0]))
-	value, err := strconv.ParseFloat(strings.ReplaceAll(args[1], ",", "."), 64)
+	reference := strings.Join(args[:len(args)-1], " ")
+	value, err := strconv.ParseFloat(strings.ReplaceAll(args[len(args)-1], ",", "."), 64)
 	if err != nil || value < 0 {
 		return "❌ Importe inválido.", mainMenu()
 	}
@@ -1293,10 +1293,11 @@ func (runtime *telegramRuntime) setMarketNumber(ctx context.Context, args []stri
 	if err != nil {
 		return "❌ " + err.Error(), mainMenu()
 	}
-	market := findMarket(config, code)
-	if market == nil {
-		return "❌ Mercado no configurado: " + code, mainMenu()
+	market, err := resolveMarketReference(config, reference)
+	if err != nil {
+		return "❌ " + err.Error(), mainMenu()
 	}
+	code := asString(market["code"])
 	market[field] = value
 	if err := runtime.edge.send(ctx, http.MethodPut, "/api/config", map[string]any{
 		"config": config, "reason": "Telegram " + label,
@@ -1376,6 +1377,49 @@ func (runtime *telegramRuntime) createOffer(ctx context.Context, kind string, ar
 		return "❌ " + err.Error(), mainMenu()
 	}
 	return "✅ Oferta creada.", mainMenu()
+}
+
+var marketAliasReplacer = strings.NewReplacer(
+	"á", "a", "é", "e", "í", "i", "ó", "o", "ú", "u", "ü", "u", "ñ", "n",
+	"Á", "a", "É", "e", "Í", "i", "Ó", "o", "Ú", "u", "Ü", "u", "Ñ", "n",
+)
+
+// normalizeMarketAlias permite que /fiat tropical o /fiat clasica encuentren
+// el label del mercado sin exigir mayúsculas ni tildes.
+func normalizeMarketAlias(value string) string {
+	return strings.Join(strings.Fields(marketAliasReplacer.Replace(strings.ToLower(strings.TrimSpace(value)))), " ")
+}
+
+// resolveMarketReference acepta el código canónico o el label visible. El
+// código tiene prioridad; si dos mercados comparten label, se rechaza para no
+// ajustar el mercado equivocado.
+func resolveMarketReference(config map[string]any, reference string) (map[string]any, error) {
+	reference = strings.TrimSpace(reference)
+	if reference == "" {
+		return nil, fmt.Errorf("Falta el mercado.")
+	}
+	for _, item := range asList(config["markets"]) {
+		market := asMap(item)
+		if strings.EqualFold(asString(market["code"]), reference) {
+			return market, nil
+		}
+	}
+	wanted := normalizeMarketAlias(reference)
+	var found map[string]any
+	for _, item := range asList(config["markets"]) {
+		market := asMap(item)
+		if normalizeMarketAlias(asString(market["label"])) != wanted {
+			continue
+		}
+		if found != nil {
+			return nil, fmt.Errorf("Nombre de mercado ambiguo: %s. Usa el código.", reference)
+		}
+		found = market
+	}
+	if found == nil {
+		return nil, fmt.Errorf("Mercado no configurado: %s", reference)
+	}
+	return found, nil
 }
 
 func findMarket(config map[string]any, code string) map[string]any {

@@ -48,3 +48,36 @@ func TestOfferSideStatsUsaConteoPorLadoCuandoNoHayOfertas(t *testing.T) {
 		t.Fatalf("buy=%v/%s sell=%v/%s", buyMedian, buyLabel, sellMedian, sellLabel)
 	}
 }
+
+func TestResolveMarketReferenceByCodeLabelAndAccent(t *testing.T) {
+	config := map[string]any{"markets": []any{
+		map[string]any{"code": "CLASICA", "label": "Clásica"},
+		map[string]any{"code": "BANDECPREPAGO", "label": "Tropical"},
+		map[string]any{"code": "BANK_CUP", "label": "CUP"},
+		map[string]any{"code": "BANCO_METRO", "label": "Banco Metropolitano"},
+	}}
+	cases := map[string]string{
+		"clasica":             "CLASICA",
+		"Clásica":             "CLASICA",
+		"CLASICA":             "CLASICA",
+		"tropical":            "BANDECPREPAGO",
+		"cup":                 "BANK_CUP",
+		"banco metropolitano": "BANCO_METRO",
+	}
+	for reference, want := range cases {
+		market, err := resolveMarketReference(config, reference)
+		if err != nil || asString(market["code"]) != want {
+			t.Fatalf("%q => %+v err=%v, quiero %s", reference, market, err, want)
+		}
+	}
+	if _, err := resolveMarketReference(config, "noexiste"); err == nil {
+		t.Fatal("se esperaba error para un mercado inexistente")
+	}
+	ambiguous := map[string]any{"markets": []any{
+		map[string]any{"code": "A", "label": "Mismo"},
+		map[string]any{"code": "B", "label": "Mismo"},
+	}}
+	if _, err := resolveMarketReference(ambiguous, "mismo"); err == nil {
+		t.Fatal("se esperaba error para un nombre ambiguo")
+	}
+}
