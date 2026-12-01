@@ -93,6 +93,12 @@ if [[ "$fiat_mismatch" == "0" ]]; then
 else
   fail "movimientos fiat descuadrados: $fiat_mismatch"
 fi
+fiat_chain=$("${PSQL[@]}" "with latest as (select distinct on (coin) coin, balance_after from shadow.fiat_ledger where balance_after is not null order by coin, created_at desc, id desc) select count(*) from latest join lateral (select (m->>'fiatBalance')::numeric as current from shadow.runtime_config, jsonb_array_elements(config_json->'markets') m where m->>'code'=latest.coin) c on true where abs(latest.balance_after-c.current) > 0.00000001;" | tr -d '[:space:]')
+if [[ "$fiat_chain" == "0" ]]; then
+  pass "último saldo fiat coincide con el libro"
+else
+  fail "saldo fiat distinto del último movimiento: $fiat_chain"
+fi
 negative_fiat=$("${PSQL[@]}" "select string_agg(m->>'code', ',' order by m->>'code') from shadow.runtime_config, jsonb_array_elements(config_json->'markets') m where (m->>'fiatBalance')::numeric < -0.01;" | tr -d '[:space:]')
 if [[ -z "$negative_fiat" ]]; then
   pass "sin fiat propio negativo"
