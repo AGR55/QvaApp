@@ -1191,6 +1191,16 @@ func sizePayloadAmount(
 	}
 	orderMin, _ := decimal.Parse(strings.TrimSpace(payload.OrderMin))
 	orderMax, _ := decimal.Parse(strings.TrimSpace(payload.OrderMax))
+	offerAmount, _ := decimal.Parse(strings.TrimSpace(payload.Amount))
+	offerReceive, _ := decimal.Parse(strings.TrimSpace(payload.Receive))
+	// QvaPay serializa la tasa a 8 decimales; para dimensionar y calcular el
+	// fiat usamos los importes originales de la oferta, que son exactos.
+	sizeRate := rate
+	if offerAmount.Sign() > 0 && offerReceive.Sign() > 0 {
+		if exactRate, rateErr := offerReceive.Div(offerAmount); rateErr == nil {
+			sizeRate = exactRate
+		}
+	}
 	fiatAvailable := config.FiatAvailable(payload.Coin)
 	fiatAvailable = fiatAvailable.Sub(usage.CommittedFiatCost(payload.Coin, market.OutgoingFee))
 	if fiatAvailable.Sign() < 0 {
@@ -1202,7 +1212,7 @@ func sizePayloadAmount(
 		OrderMax:          orderMax,
 		FiatAvailable:     fiatAvailable,
 		OutgoingFee:       market.OutgoingFee,
-		Rate:              rate,
+		Rate:              sizeRate,
 		PerOperationMax:   config.Limits.MaxQusdPerOperation,
 		MarketMaxQusd:     market.PurchaseMaxQusd,
 		MarketMinQusd:     market.PurchaseMinQusd,
@@ -1215,7 +1225,11 @@ func sizePayloadAmount(
 	if size.Amount.Sign() <= 0 {
 		return decimal.Zero(), decimal.Zero(), true, size.Reason
 	}
-	return size.Amount, size.Amount.Mul(rate), true, size.Reason
+	receive := size.Amount.Mul(sizeRate)
+	if offerAmount.Sign() > 0 && size.Amount.Cmp(offerAmount) == 0 && offerReceive.Sign() > 0 {
+		receive = offerReceive
+	}
+	return size.Amount, receive, true, size.Reason
 }
 
 // remaining devuelve cuánto margen queda de un límite. Cero significa sin

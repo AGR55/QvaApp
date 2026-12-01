@@ -478,3 +478,26 @@ func TestAutoTraderNoReaplicaUnaOperacionYaEnviada(t *testing.T) {
 		t.Fatalf("no debía reaplicar, llamadas = %d", executor.calls)
 	}
 }
+
+func TestSizePayloadAmountUsesExactOfferReceive(t *testing.T) {
+	config := core.Config{
+		Limits: riskpolicy.Limits{
+			MaxQusdPerOperation:       decimal.MustParse("100"),
+			MaxConcurrentQusdExposure: decimal.MustParse("1000"),
+			MaxDailyAppliedQusd:       decimal.MustParse("1000"),
+		},
+		Markets: map[string]core.Market{
+			"CLASICA": {Code: "CLASICA", Active: true, PurchaseMaxQusd: decimal.MustParse("100")},
+		},
+		Fiat: map[string]decimal.Value{"CLASICA": decimal.MustParse("1000")},
+	}
+	payload := hunterPayload{
+		OfferUUID: "offer-exact", Coin: "CLASICA", Side: "buy", Decision: "auto_buy",
+		Amount: "3", Receive: "10", Rate: "3.33333333",
+		OfferKind: "flexible", Available: "3", OrderMin: "1", OrderMax: "3",
+	}
+	amount, receive, sized, reason := sizePayloadAmount(payload, config, core.Usage{}, decimal.MustParse("3.33333333"))
+	if !sized || amount.Cmp(decimal.MustParse("3")) != 0 || receive.Cmp(decimal.MustParse("10")) != 0 {
+		t.Fatalf("amount=%s receive=%s sized=%v reason=%q", amount.Compact(), receive.Compact(), sized, reason)
+	}
+}
