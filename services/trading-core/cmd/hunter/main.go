@@ -1014,6 +1014,7 @@ func (service *service) poll(ctx context.Context) {
 		}
 	}
 	service.candidates.Add(uint64(result.Candidates))
+	service.enqueueFast(result)
 	if err := service.persist(ctx, result); err != nil {
 		service.errors.Add(1)
 		result.Error = err.Error()
@@ -1033,17 +1034,24 @@ func (service *service) record(result *pollResult) {
 	}
 }
 
+// enqueueFast manda un candidato al core sin esperar al lote. También se usa
+// en polling: el lote sigue persistiendo el evento como respaldo, pero la toma
+// no espera a que termine la transacción.
+func (service *service) enqueueFast(result *pollResult) {
+	if !service.fastEnabled || result == nil || result.Candidates <= 0 {
+		return
+	}
+	select {
+	case service.fastQueue <- result:
+	default:
+		service.fastErrors.Add(1)
+	}
+}
+
 func (service *service) enqueue(result *pollResult) {
 	// El camino directo no espera al journal ni al lote; ambos siguen siendo el
 	// respaldo si el core no lo acepta.
-	if service.fastEnabled && result.Candidates > 0 &&
-		(result.Source == "stream" || result.Source == "webhook") {
-		select {
-		case service.fastQueue <- result:
-		default:
-			service.fastErrors.Add(1)
-		}
-	}
+	service.enqueueFast(result)
 	if service.spool != nil {
 		if err := service.spool.Append(result); err != nil {
 			service.recordStreamError()

@@ -67,3 +67,16 @@ func TestSendFastCandidatesPublicaElCandidato(t *testing.T) {
 		t.Fatalf("métricas ingest=%d errors=%d", service.fastIngest.Load(), service.fastErrors.Load())
 	}
 }
+
+func TestEnqueueFastIncluyeCandidatosDePoll(t *testing.T) {
+	service := &service{fastEnabled: true, fastQueue: make(chan *pollResult, 1)}
+	result := &pollResult{Source: "poll", Candidates: 1}
+	service.enqueueFast(result)
+	if len(service.fastQueue) != 1 {
+		t.Fatalf("cola = %d", len(service.fastQueue))
+	}
+	service.enqueueFast(&pollResult{Source: "poll", Candidates: 0})
+	if len(service.fastQueue) != 1 {
+		t.Fatalf("un resultado sin candidatos no debe encolarse: %d", len(service.fastQueue))
+	}
+}
