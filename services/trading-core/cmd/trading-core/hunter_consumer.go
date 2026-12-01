@@ -304,13 +304,15 @@ func (consumer *hunterConsumer) run(ctx context.Context) {
 	consumer.refreshExclusions(ctx)
 	if consumer.magda != nil {
 		go consumer.magda.Run(ctx)
+		fiatRepo := &runtimeconfig.Repository{Pool: consumer.pool}
 		coverer := magda.NewCoverer(
 			consumer.magda,
-			&runtimeconfig.Repository{Pool: consumer.pool},
+			fiatRepo,
 			newPostgresCoverStore(consumer.pool),
 			consumer.logger,
 			consumer.notifyMagda,
 		)
+		coverer.SetLocalReader(fiatRepo)
 		if err := coverer.Load(ctx); err != nil {
 			consumer.logger.Warn("no se pudieron recuperar coberturas fiat pendientes", "error", err)
 		}

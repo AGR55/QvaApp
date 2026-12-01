@@ -20,6 +20,10 @@ type LocalFiatMover interface {
 	ApplyFiatMovementResult(context.Context, runtimeconfig.FiatMovement) (runtimeconfig.FiatMovementResult, error)
 }
 
+type localFiatLoader interface {
+	Load(context.Context) (runtimeconfig.Config, int64, error)
+}
+
 // CoverStore persiste las coberturas pendientes para sobrevivir reinicios.
 type CoverStore interface {
 	Save(context.Context, CoverTask) error
@@ -52,6 +56,7 @@ type coverState struct {
 type Coverer struct {
 	client   debitClient
 	local    LocalFiatMover
+	loader   localFiatLoader
 	store    CoverStore
 	logger   *slog.Logger
 	notify   func(context.Context, string, string)
@@ -91,6 +96,14 @@ func NewCoverer(
 func (coverer *Coverer) SetOnCredit(callback func()) {
 	if coverer != nil {
 		coverer.onCredit = callback
+	}
+}
+
+// SetLocalReader permite leer el saldo propio antes de cobrar y recuperar
+// saldos negativos huérfanos.
+func (coverer *Coverer) SetLocalReader(loader localFiatLoader) {
+	if coverer != nil {
+		coverer.loader = loader
 	}
 }
 
@@ -139,6 +152,14 @@ func (coverer *Coverer) Cover(
 		coverer.mu.Unlock()
 		return
 	}
+	// Una sola cobertura por moneda evita que dos operaciones concilien el
+	// mismo saldo negativo y cobren dos veces a Magda.
+	for _, pending := range coverer.tasks {
+		if pending.Coin == coin {
+			coverer.mu.Unlock()
+			return
+		}
+	}
 	task := &coverState{CoverTask: CoverTask{
 		OperationID: operationID,
 		Coin:        coin,
@@ -162,7 +183,9 @@ func (coverer *Coverer) Run(ctx context.Context) {
 		return
 	}
 	ticker := time.NewTicker(time.Second)
+	recoveryTicker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	defer recoveryTicker.Stop()
 	for {
 		coverer.runDue(ctx)
 		select {
@@ -170,6 +193,8 @@ func (coverer *Coverer) Run(ctx context.Context) {
 			return
 		case <-coverer.wake:
 		case <-ticker.C:
+		case <-recoveryTicker.C:
+			coverer.recoverNegatives(ctx)
 		}
 	}
 }
@@ -194,6 +219,23 @@ func (coverer *Coverer) attempt(ctx context.Context, task *coverState) {
 	if err != nil || amount.Sign() <= 0 {
 		coverer.drop(context.Background(), task.OperationID)
 		return
+	}
+	if coverer.loader != nil {
+		config, _, loadErr := coverer.loader.Load(ctx)
+		if loadErr == nil {
+			own, found := marketFiat(config, task.Coin)
+			if !found || own >= -1e-8 {
+				// Otra cobertura ya dejó el saldo en cero.
+				coverer.drop(ctx, task.OperationID)
+				return
+			}
+			currentMissing, parseErr := decimal.Parse(strconv.FormatFloat(-own, 'f', -1, 64))
+			if parseErr == nil && currentMissing.Sign() > 0 && currentMissing.Cmp(amount) < 0 {
+				amount = currentMissing
+				task.Amount = amount.Format(8)
+				coverer.persist(ctx, task.CoverTask)
+			}
+		}
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	result, debitErr := coverer.client.Debit(
@@ -301,6 +343,42 @@ func (coverer *Coverer) signal() {
 	case coverer.wake <- struct{}{}:
 	default:
 	}
+}
+
+// recoverNegatives cubre saldos negativos heredados o que quedaron sin tarea
+// por un reinicio. Se ejecuta fuera del camino de decisión.
+func (coverer *Coverer) recoverNegatives(ctx context.Context) {
+	if coverer == nil || coverer.loader == nil || coverer.client == nil {
+		return
+	}
+	config, _, err := coverer.loader.Load(ctx)
+	if err != nil {
+		if coverer.logger != nil {
+			coverer.logger.Warn("no se pudo leer el fiat para recuperar negativos", "error", err)
+		}
+		return
+	}
+	for _, market := range config.Markets {
+		if market.FiatBalance >= -1e-8 {
+			continue
+		}
+		missing, err := decimal.Parse(strconv.FormatFloat(-market.FiatBalance, 'f', -1, 64))
+		if err != nil || missing.Sign() <= 0 {
+			continue
+		}
+		operationID := "recovery:" + market.Code + ":" + missing.Format(8)
+		coverer.Cover(ctx, operationID, market.Code, missing,
+			"Cobertura de saldo fiat negativo heredado")
+	}
+}
+
+func marketFiat(config runtimeconfig.Config, coin string) (float64, bool) {
+	for _, market := range config.Markets {
+		if market.Code == coin {
+			return market.FiatBalance, true
+		}
+	}
+	return 0, false
 }
 
 // CoverStats es la foto para /metrics.

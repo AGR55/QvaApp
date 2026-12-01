@@ -37,6 +37,13 @@ type fakeLocalFiat struct {
 	calls   int
 	applied bool
 	last    runtimeconfig.FiatMovement
+	config  runtimeconfig.Config
+}
+
+func (local *fakeLocalFiat) Load(context.Context) (runtimeconfig.Config, int64, error) {
+	local.mu.Lock()
+	defer local.mu.Unlock()
+	return local.config, 1, nil
 }
 
 func (local *fakeLocalFiat) ApplyFiatMovementResult(
@@ -176,5 +183,62 @@ func TestCovererLoadsPendingTaskAndResumes(t *testing.T) {
 	}
 	if stats := coverer.Stats(); stats.Pending != 0 || stats.Applied != 1 {
 		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestCovererKeepsOnePendingTaskPerCoin(t *testing.T) {
+	client := &fakeDebitClient{}
+	local := &fakeLocalFiat{applied: true}
+	coverer := NewCoverer(client, local, nil, nil, nil)
+	coverer.now = func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+	coverer.Cover(context.Background(), "op-1", "BANK_CUP", decimal.MustParse("100"), "cobertura")
+	coverer.Cover(context.Background(), "op-2", "BANK_CUP", decimal.MustParse("50"), "cobertura")
+	if stats := coverer.Stats(); stats.Pending != 1 {
+		t.Fatalf("pendientes = %d", stats.Pending)
+	}
+	coverer.runDue(context.Background())
+	if client.calls != 1 || client.lastKey != "cover:op-1" || local.last.Key != "partner-cover:op-1" {
+		t.Fatalf("client=%+v local=%+v", client, local.last)
+	}
+}
+
+func TestCovererRecoversOrphanNegativeBalance(t *testing.T) {
+	client := &fakeDebitClient{}
+	local := &fakeLocalFiat{applied: true, config: runtimeconfig.Config{Markets: []runtimeconfig.Market{
+		{Code: "BANK_CUP", FiatBalance: -100},
+	}}}
+	coverer := NewCoverer(client, local, nil, nil, nil)
+	coverer.SetLocalReader(local)
+	coverer.now = func() time.Time { return time.UnixMilli(1_700_000_000_000) }
+	coverer.recoverNegatives(context.Background())
+	if stats := coverer.Stats(); stats.Pending != 1 {
+		t.Fatalf("pendientes = %d", stats.Pending)
+	}
+	coverer.runDue(context.Background())
+	if client.calls != 1 || client.lastKey != "cover:recovery:BANK_CUP:100.00000000" {
+		t.Fatalf("cliente = %+v", client)
+	}
+	if local.last.Key != "partner-cover:recovery:BANK_CUP:100.00000000" {
+		t.Fatalf("local = %+v", local.last)
+	}
+	if stats := coverer.Stats(); stats.Pending != 0 || stats.Applied != 1 {
+		t.Fatalf("stats = %+v", stats)
+	}
+}
+
+func TestCovererDropsTaskWhenBalanceIsAlreadyCovered(t *testing.T) {
+	client := &fakeDebitClient{}
+	local := &fakeLocalFiat{applied: true, config: runtimeconfig.Config{Markets: []runtimeconfig.Market{
+		{Code: "BANK_CUP", FiatBalance: 0},
+	}}}
+	coverer := NewCoverer(client, local, nil, nil, nil)
+	coverer.SetLocalReader(local)
+	coverer.Cover(context.Background(), "op-covered", "BANK_CUP", decimal.MustParse("100"), "cobertura")
+	coverer.runDue(context.Background())
+	if client.calls != 0 || local.calls != 0 {
+		t.Fatalf("no debía cobrar: client=%d local=%d", client.calls, local.calls)
+	}
+	if stats := coverer.Stats(); stats.Pending != 0 {
+		t.Fatalf("pendientes = %d", stats.Pending)
 	}
 }
