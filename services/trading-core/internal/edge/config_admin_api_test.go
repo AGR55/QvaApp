@@ -13,10 +13,11 @@ import (
 )
 
 type fakeAdminConfigStore struct {
-	config    runtimeconfig.Config
-	version   int64
-	revisions []runtimeconfig.Revision
-	saves     int
+	config      runtimeconfig.Config
+	version     int64
+	revisions   []runtimeconfig.Revision
+	saves       int
+	lastOptions runtimeconfig.SaveOptions
 }
 
 func (store *fakeAdminConfigStore) Load(context.Context) (runtimeconfig.Config, int64, error) {
@@ -27,6 +28,7 @@ func (store *fakeAdminConfigStore) Load(context.Context) (runtimeconfig.Config, 
 }
 
 func (store *fakeAdminConfigStore) SaveWithOptions(_ context.Context, config runtimeconfig.Config, reason, actor string, now time.Time, options runtimeconfig.SaveOptions) (int64, error) {
+	store.lastOptions = options
 	if options.ExpectedVersion > 0 && options.ExpectedVersion != store.version {
 		return 0, runtimeconfig.ErrVersionConflict
 	}
@@ -325,6 +327,9 @@ func TestConfigAdminAPIRequiresVersionAndRejectsStaleWrites(t *testing.T) {
 	}
 	if store.saves != 1 {
 		t.Fatalf("saves = %d", store.saves)
+	}
+	if store.lastOptions.PreserveFiat || !store.lastOptions.RecordFiatDeltas {
+		t.Fatalf("opciones completas = %+v", store.lastOptions)
 	}
 	staleAgain := strings.Replace(body, `"reason":"cambio"`, `"reason":"cambio","expectedVersion":1`, 1)
 	if got := configAdminDo(api, http.MethodPut, configAdminPath, staleAgain, cookie, csrf, "https://panel.example"); got.Code != http.StatusConflict {

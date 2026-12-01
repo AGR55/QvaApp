@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,6 +73,11 @@ var ErrVersionConflict = errors.New("runtimeconfig: versión de configuración d
 type SaveOptions struct {
 	ExpectedVersion int64
 	PreserveFiat    bool
+	// RecordFiatDeltas registra en el libro la diferencia entre el fiat actual
+	// y el entrante. Se usa en la configuración completa del panel para que un
+	// cambio de saldo no quede fuera del historial.
+	RecordFiatDeltas bool
+	FiatSource       string
 }
 
 // Save valida y persiste la configuración en una transacción, incrementando la
@@ -135,14 +142,21 @@ func (repository *Repository) SaveWithOptions(
 		if options.ExpectedVersion > 0 && options.ExpectedVersion != version {
 			return 0, ErrVersionConflict
 		}
-		if options.PreserveFiat {
-			var current Config
+		var current Config
+		if options.PreserveFiat || options.RecordFiatDeltas {
 			if err := json.Unmarshal(currentPayload, &current); err != nil {
 				return 0, fmt.Errorf("runtimeconfig: configuración actual ilegible: %w", err)
 			}
+		}
+		if options.PreserveFiat {
 			preserveFiat(&config, current)
 		}
 		version++
+		if options.RecordFiatDeltas {
+			if err := recordFiatDeltas(ctx, tx, &config, current, version, options.FiatSource, timestamp); err != nil {
+				return 0, err
+			}
+		}
 	}
 	payload, err := json.Marshal(config)
 	if err != nil {
@@ -186,6 +200,60 @@ func (repository *Repository) SaveWithOptions(
 		return 0, err
 	}
 	return version, nil
+}
+
+func recordFiatDeltas(
+	ctx context.Context,
+	tx pgx.Tx,
+	incoming *Config,
+	current Config,
+	version int64,
+	source string,
+	now int64,
+) error {
+	if incoming == nil {
+		return nil
+	}
+	balances := make(map[string]float64, len(current.Markets))
+	for _, market := range current.Markets {
+		balances[market.Code] = roundFiat(market.FiatBalance)
+	}
+	if strings.TrimSpace(source) == "" {
+		source = "Ajuste manual desde el panel"
+	}
+	for index := range incoming.Markets {
+		market := &incoming.Markets[index]
+		before, ok := balances[market.Code]
+		if !ok {
+			continue
+		}
+		after := roundFiat(market.FiatBalance)
+		delta := roundFiat(after - before)
+		if math.Abs(delta) <= 1e-8 {
+			market.FiatBalance = before
+			continue
+		}
+		direction, amount := "credit", delta
+		if delta < 0 {
+			direction, amount = "debit", -delta
+		}
+		key := fmt.Sprintf("panel-fiat:%d:%s", version, market.Code)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO shadow.fiat_ledger
+				(operation_uuid, coin, direction, amount, source, created_at,
+				 balance_before, balance_after)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (operation_uuid) DO NOTHING`,
+			key, market.Code, direction, strconv.FormatFloat(amount, 'f', 8, 64),
+			truncate(source, MaxReasonLength), now,
+			strconv.FormatFloat(before, 'f', 8, 64),
+			strconv.FormatFloat(after, 'f', 8, 64),
+		); err != nil {
+			return err
+		}
+		market.FiatBalance = after
+	}
+	return nil
 }
 
 // preserveFiat copia el saldo de cada mercado existente. Los mercados nuevos

@@ -508,8 +508,10 @@ func (api *ConfigAdminAPI) persistConfig(
 		reason = "Configuración actualizada desde el panel"
 	}
 	_, err := api.Config.SaveWithOptions(ctx, config, reason, "panel", now, runtimeconfig.SaveOptions{
-		ExpectedVersion: expectedVersion,
-		PreserveFiat:    preserveFiat,
+		ExpectedVersion:  expectedVersion,
+		PreserveFiat:     preserveFiat,
+		RecordFiatDeltas: !preserveFiat,
+		FiatSource:       reason,
 	})
 	switch {
 	case errors.Is(err, runtimeconfig.ErrVersionConflict):
