@@ -607,6 +607,8 @@ type service struct {
 	fastEnabled               bool
 	fastIngest                atomic.Uint64
 	fastErrors                atomic.Uint64
+	fastSentMu                sync.Mutex
+	fastSent                  map[string]time.Time
 }
 
 func (service *service) startStream(ctx context.Context, logger *slog.Logger) {
@@ -1187,6 +1189,40 @@ func (service *service) fastLoop(ctx context.Context) {
 	}
 }
 
+// fastAlreadySent evita repetir el HTTP del mismo eventId. El evento cambia
+// cuando cambian minuto, tasa o importes; una repetición idéntica ya está
+// cubierta por el lote si el core la necesita.
+func (service *service) fastAlreadySent(eventID string, now time.Time) bool {
+	service.fastSentMu.Lock()
+	defer service.fastSentMu.Unlock()
+	if sentAt, ok := service.fastSent[eventID]; ok {
+		if now.Sub(sentAt) < 2*time.Minute {
+			return true
+		}
+		delete(service.fastSent, eventID)
+	}
+	return false
+}
+
+func (service *service) markFastSent(eventID string, now time.Time) {
+	service.fastSentMu.Lock()
+	defer service.fastSentMu.Unlock()
+	if service.fastSent == nil {
+		service.fastSent = make(map[string]time.Time)
+	}
+	if len(service.fastSent) >= 4096 {
+		for key, sentAt := range service.fastSent {
+			if now.Sub(sentAt) >= 2*time.Minute {
+				delete(service.fastSent, key)
+			}
+		}
+		if len(service.fastSent) >= 4096 {
+			service.fastSent = make(map[string]time.Time)
+		}
+	}
+	service.fastSent[eventID] = now
+}
+
 func (service *service) sendFastCandidates(ctx context.Context, result *pollResult) {
 	for _, evaluation := range result.Evaluations {
 		if evaluation.Decision != "auto_buy" && evaluation.Decision != "manual_sell" {
@@ -1194,6 +1230,10 @@ func (service *service) sendFastCandidates(ctx context.Context, result *pollResu
 		}
 		evaluation.EventID = candidateEventID(evaluation, result.PolledAt)
 		evaluation.Source = result.Source
+		now := time.Now()
+		if service.fastAlreadySent(evaluation.EventID, now) {
+			continue
+		}
 		body, err := json.Marshal(evaluation)
 		if err != nil {
 			service.fastErrors.Add(1)
@@ -1213,6 +1253,7 @@ func (service *service) sendFastCandidates(ctx context.Context, result *pollResu
 				response.Body.Close()
 				if response.StatusCode >= 200 && response.StatusCode < 300 {
 					service.fastIngest.Add(1)
+					service.markFastSent(evaluation.EventID, now)
 					cancel()
 					continue
 				}

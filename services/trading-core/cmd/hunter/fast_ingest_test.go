@@ -80,3 +80,29 @@ func TestEnqueueFastIncluyeCandidatosDePoll(t *testing.T) {
 		t.Fatalf("un resultado sin candidatos no debe encolarse: %d", len(service.fastQueue))
 	}
 }
+
+func TestSendFastCandidatesNoRepiteElMismoEventID(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer server.Close()
+	service := &service{
+		cfg:        config{CoreIngestURL: server.URL},
+		fastClient: server.Client(),
+	}
+	result := &pollResult{
+		PolledAt: 1_700_000_000, Source: "poll", Candidates: 1,
+		Evaluations: []hunter.Evaluation{{
+			OfferUUID: "offer-1", Coin: "BANK_CUP", Side: "buy", Decision: "auto_buy",
+			Amount: decimal.MustParse("5"), Receive: decimal.MustParse("6000"),
+			Rate: decimal.MustParse("1200"), ObservedAt: 1_700_000_000_000,
+		}},
+	}
+	service.sendFastCandidates(context.Background(), result)
+	service.sendFastCandidates(context.Background(), result)
+	if requests != 1 {
+		t.Fatalf("peticiones = %d, quiero 1", requests)
+	}
+}
