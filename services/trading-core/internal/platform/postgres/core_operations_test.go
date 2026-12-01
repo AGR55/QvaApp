@@ -516,7 +516,7 @@ func TestGuardAndUsageCombinaGuardaYUso(t *testing.T) {
 	if _, err := repository.Transition(ctx, "op-daily", core.StateConfirmed, 300); err != nil {
 		t.Fatal(err)
 	}
-	guard, usage, err := repository.GuardAndUsage(ctx, "op-combined", "offer-combined", 0)
+	guard, usage, err := repository.GuardAndUsage(ctx, "op-combined", "offer-combined", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -573,7 +573,7 @@ func TestGuardAndUsageReturnsCommittedFiatUntilLedgerDebitExists(t *testing.T) {
 		offerUUID); err != nil {
 		t.Fatal(err)
 	}
-	_, usage, err := repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0)
+	_, usage, err := repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -587,7 +587,7 @@ func TestGuardAndUsageReturnsCommittedFiatUntilLedgerDebitExists(t *testing.T) {
 		VALUES ($1, 'BANK_CUP', 'debit', 100, 'prueba', 2)`, offerUUID); err != nil {
 		t.Fatal(err)
 	}
-	_, usage, err = repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0)
+	_, usage, err = repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func TestGuardAndUsageCountsReservedCoreOperationAsCommittedFiat(t *testing.T) {
 	if err := repository.CreateReserved(ctx, operation, offerUUID, "buy"); err != nil {
 		t.Fatal(err)
 	}
-	_, usage, err := repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	_, usage, err := repository.GuardAndUsage(ctx, "other-event", "other-offer", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -636,7 +636,7 @@ func TestGuardAndUsageCountsReservedCoreOperationAsCommittedFiat(t *testing.T) {
 	if _, err := repository.Transition(ctx, eventID, core.StateConfirmed, 3); err != nil {
 		t.Fatal(err)
 	}
-	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -649,7 +649,7 @@ func TestGuardAndUsageCountsReservedCoreOperationAsCommittedFiat(t *testing.T) {
 		VALUES ($1, 'BANK_CUP', 'debit', 50, 'prueba', 2)`, offerUUID); err != nil {
 		t.Fatal(err)
 	}
-	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

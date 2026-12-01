@@ -821,7 +821,7 @@ func (consumer *hunterConsumer) consumeParsed(
 	rate, _ := decimal.Parse(payload.Rate)
 	nowMS := postgres.NowMS()
 	dayStart := nowMS - nowMS%86_400_000
-	guard, usage, guardErr := consumer.guardAndUsage(ctx, event.EventID, payload.OfferUUID, dayStart)
+	guard, usage, guardErr := consumer.guardAndUsage(ctx, event.EventID, payload.OfferUUID, dayStart, nowMS-5000)
 	if guardErr != nil {
 		// Sin guarda ni uso no se puede decidir con seguridad: el evento se
 		// reintenta en vez de aplicar con fiat/exposición desconocidos.
@@ -1055,8 +1055,14 @@ func (consumer *hunterConsumer) recordLocalOperation(
 		State: state, AutoApplied: true, OrderUUID: operation.OrderUUID,
 		CounterpartyID: payload.CounterpartyID, CreatedAt: now, UpdatedAt: now,
 	})
-	if err != nil && consumer.logger != nil {
-		consumer.logger.Warn("no se pudo publicar la operación en el panel", "operation_id", operationID, "error", err)
+	if err != nil {
+		if consumer.logger != nil {
+			consumer.logger.Warn("no se pudo publicar la operación en el panel", "operation_id", operationID, "error", err)
+		}
+	} else {
+		// La operación ya cuenta como fiat comprometido; el siguiente evento
+		// debe releerlo antes de dimensionar.
+		consumer.invalidateUsage()
 	}
 	if state == "applied" {
 		consumer.notifyApplied(ctx, payload, amount, receive, operation)
@@ -1228,6 +1234,7 @@ func remaining(limit, used decimal.Value) decimal.Value {
 const (
 	controlCacheTTL       = time.Second
 	controlWorkerMaxAge   = 250 * time.Millisecond
+	usageCacheTTL         = time.Second
 	exclusionCacheTTL     = time.Second
 	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
@@ -1474,18 +1481,20 @@ func (consumer *hunterConsumer) liveBalance(ctx context.Context) (decimal.Value,
 func (consumer *hunterConsumer) guardAndUsage(
 	ctx context.Context,
 	eventID, offerUUID string,
-	dailySinceMS int64,
+	dailySinceMS, recentConfirmedSinceMS int64,
 ) (postgres.OfferGuard, core.Usage, error) {
 	now := time.Now()
 	consumer.usageMu.Lock()
-	if !consumer.usageAt.IsZero() && now.Sub(consumer.usageAt) < 250*time.Millisecond {
+	if !consumer.usageAt.IsZero() && now.Sub(consumer.usageAt) < usageCacheTTL {
 		usage := consumer.usageValue
 		consumer.usageMu.Unlock()
 		guard, err := consumer.operationRepo.OfferGuard(ctx, eventID, offerUUID)
 		return guard, usage, err
 	}
 	consumer.usageMu.Unlock()
-	guard, usage, err := consumer.operationRepo.GuardAndUsage(ctx, eventID, offerUUID, dailySinceMS)
+	guard, usage, err := consumer.operationRepo.GuardAndUsage(
+		ctx, eventID, offerUUID, dailySinceMS, recentConfirmedSinceMS,
+	)
 	if err == nil {
 		consumer.usageMu.Lock()
 		consumer.usageValue = usage

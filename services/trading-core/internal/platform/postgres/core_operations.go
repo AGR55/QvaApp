@@ -191,7 +191,7 @@ func (repository *CoreOperationRepository) OfferGuard(
 func (repository *CoreOperationRepository) GuardAndUsage(
 	ctx context.Context,
 	eventID, offerUUID string,
-	dailySinceMS int64,
+	dailySinceMS, recentConfirmedSinceMS int64,
 ) (OfferGuard, core.Usage, error) {
 	var guard OfferGuard
 	var exposureText, dailyText, sellText string
@@ -216,15 +216,16 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 			SELECT coin, SUM(fiat) AS fiat, COUNT(*) AS operations
 			FROM (
 				-- Reservas todavía no aplicadas.
-				SELECT COALESCE(e.coin, l.coin, '') AS coin,
+				SELECT COALESCE(e.coin, '') AS coin,
 				       o.fiat_amount::numeric AS fiat
 				FROM shadow.core_operations o
 				LEFT JOIN shadow.hunter_events e ON e.event_id = o.operation_id
-				LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
 				WHERE o.side = 'buy'
 				  AND (
 				    o.state IN ('reserved', 'submitted', 'uncertain')
-				    OR (o.state = 'confirmed' AND l.uuid IS NULL)
+				    OR (o.state = 'confirmed' AND o.updated_at >= $4 AND NOT EXISTS (
+				      SELECT 1 FROM shadow.local_operations l WHERE l.uuid = o.offer_uuid
+				    ))
 				  )
 				  AND NOT EXISTS (
 				    SELECT 1 FROM shadow.fiat_ledger f
@@ -281,7 +282,7 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 			(SELECT COALESCE(SUM(qusd_amount::numeric) FILTER (WHERE side = 'sell'), 0)::text FROM active),
 			(SELECT COALESCE(jsonb_object_agg(coin, fiat::text), '{}'::jsonb) FROM committed),
 			(SELECT COALESCE(jsonb_object_agg(coin, operations), '{}'::jsonb) FROM committed)`,
-		eventID, offerUUID, dailySinceMS,
+		eventID, offerUUID, dailySinceMS, recentConfirmedSinceMS,
 	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText,
 		&committedFiatJSON, &committedOpsJSON)
 	if err != nil {
