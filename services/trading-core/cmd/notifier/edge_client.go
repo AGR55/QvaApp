@@ -155,7 +155,19 @@ func (client *edgeClient) dashboard(ctx context.Context) (map[string]any, error)
 }
 
 func (client *edgeClient) config(ctx context.Context) (map[string]any, error) {
-	return client.data(ctx, "/api/config")
+	config, _, err := client.configWithVersion(ctx)
+	return config, err
+}
+
+func (client *edgeClient) configWithVersion(ctx context.Context) (map[string]any, int64, error) {
+	var envelope struct {
+		Data    map[string]any `json:"data"`
+		Version int64          `json:"version"`
+	}
+	if err := client.do(ctx, http.MethodGet, "/api/config", nil, &envelope); err != nil {
+		return nil, 0, err
+	}
+	return envelope.Data, envelope.Version, nil
 }
 
 func (client *edgeClient) adjustFiat(ctx context.Context, body map[string]any) (map[string]any, error) {

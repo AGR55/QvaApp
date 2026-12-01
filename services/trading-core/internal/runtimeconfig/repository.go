@@ -58,6 +58,20 @@ func (repository *Repository) Load(ctx context.Context) (Config, int64, error) {
 	return config, version, nil
 }
 
+// ErrVersionConflict indica que la configuración cambió entre la lectura y la
+// escritura. El cliente debe recargar y reintentar.
+var ErrVersionConflict = errors.New("runtimeconfig: versión de configuración desactualizada")
+
+// SaveOptions controla la escritura.
+//
+// ExpectedVersion > 0 exige que la versión actual coincida (CAS). PreserveFiat
+// copia el fiat vigente dentro de la transacción, para que una edición que no
+// pretende tocar saldos no pueda pisar un movimiento del libro.
+type SaveOptions struct {
+	ExpectedVersion int64
+	PreserveFiat    bool
+}
+
 // Save valida y persiste la configuración en una transacción, incrementando la
 // versión y registrando una revisión. Devuelve la versión escrita.
 func (repository *Repository) Save(
@@ -66,18 +80,24 @@ func (repository *Repository) Save(
 	reason, actor string,
 	now time.Time,
 ) (int64, error) {
+	return repository.SaveWithOptions(ctx, config, reason, actor, now,
+		SaveOptions{PreserveFiat: true})
+}
+
+// SaveWithOptions aplica CAS opcional y preserva el fiat en la misma
+// transacción cuando se solicita.
+func (repository *Repository) SaveWithOptions(
+	ctx context.Context,
+	config Config,
+	reason, actor string,
+	now time.Time,
+	options SaveOptions,
+) (int64, error) {
 	if repository == nil || repository.Pool == nil {
 		return 0, errors.New("runtimeconfig: repositorio sin pool")
 	}
 	if err := Validate(config); err != nil {
 		return 0, err
-	}
-
-	payload, err := json.Marshal(config)
-	if err != nil {
-		return 0, fmt.Errorf(
-			"runtimeconfig: no se pudo serializar la configuración: %w", err,
-		)
 	}
 	reason = truncate(reason, MaxReasonLength)
 	actor = truncate(actor, MaxActorLength)
@@ -92,26 +112,51 @@ func (repository *Repository) Save(
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // el rollback tras commit es inocuo
 
-	var version int64
+	var (
+		version        int64
+		currentPayload []byte
+	)
 	err = tx.QueryRow(ctx, `
-		SELECT version
+		SELECT version, config_json
 		FROM shadow.runtime_config
 		WHERE id = 1
 		FOR UPDATE`,
-	).Scan(&version)
+	).Scan(&version, &currentPayload)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
+		if options.ExpectedVersion > 0 {
+			return 0, ErrVersionConflict
+		}
 		version = 1
+	case err != nil:
+		return 0, err
+	default:
+		if options.ExpectedVersion > 0 && options.ExpectedVersion != version {
+			return 0, ErrVersionConflict
+		}
+		if options.PreserveFiat {
+			var current Config
+			if err := json.Unmarshal(currentPayload, &current); err != nil {
+				return 0, fmt.Errorf("runtimeconfig: configuración actual ilegible: %w", err)
+			}
+			preserveFiat(&config, current)
+		}
+		version++
+	}
+	payload, err := json.Marshal(config)
+	if err != nil {
+		return 0, fmt.Errorf(
+			"runtimeconfig: no se pudo serializar la configuración: %w", err,
+		)
+	}
+	if version == 1 {
 		_, err = tx.Exec(ctx, `
 			INSERT INTO shadow.runtime_config
 				(id, config_json, version, reason, updated_by, updated_at)
 			VALUES (1, $1::jsonb, 1, $2, $3, $4)`,
 			string(payload), reason, actor, timestamp,
 		)
-	case err != nil:
-		return 0, err
-	default:
-		version++
+	} else {
 		_, err = tx.Exec(ctx, `
 			UPDATE shadow.runtime_config
 			SET config_json = $1::jsonb,
@@ -140,6 +185,23 @@ func (repository *Repository) Save(
 		return 0, err
 	}
 	return version, nil
+}
+
+// preserveFiat copia el saldo de cada mercado existente. Los mercados nuevos
+// conservan el saldo que traiga la configuración entrante.
+func preserveFiat(incoming *Config, current Config) {
+	if incoming == nil {
+		return
+	}
+	balances := make(map[string]float64, len(current.Markets))
+	for _, market := range current.Markets {
+		balances[market.Code] = market.FiatBalance
+	}
+	for index := range incoming.Markets {
+		if balance, ok := balances[incoming.Markets[index].Code]; ok {
+			incoming.Markets[index].FiatBalance = balance
+		}
+	}
 }
 
 // SettingBool lee un ajuste booleano de shadow.runtime_settings. found=false

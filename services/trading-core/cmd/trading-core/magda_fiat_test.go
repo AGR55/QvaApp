@@ -104,10 +104,12 @@ func TestReconcilerEnqueuesCoverageWhenOwnFiatGoesNegative(t *testing.T) {
 	fiat := &fakeOperationFiat{after: -25}
 	coverer := &fakeFiatCoverer{}
 	refreshes := 0
+	usageRefreshes := 0
 	reconciler := &operationReconciler{
 		reader: &fakeOfferReader{offer: qvapay.Offer{Status: "paid"}},
 		repo:   repo, localOps: local, fiat: fiat, coverage: coverer,
 		runtimeRefresh: func() { refreshes++ },
+		usageRefresh:   func() { usageRefreshes++ },
 		now:            func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
 	reconciler.reconcileOne(context.Background(), "op-1", "offer-1", "", string(core.StateConfirmed))
@@ -118,7 +120,32 @@ func TestReconcilerEnqueuesCoverageWhenOwnFiatGoesNegative(t *testing.T) {
 	if local.state != "paid" || fiat.debits != 1 {
 		t.Fatalf("local=%+v fiat=%+v", local, fiat)
 	}
-	if refreshes != 1 {
-		t.Fatalf("refrescos de runtime = %d", refreshes)
+	if refreshes != 1 || usageRefreshes != 1 {
+		t.Fatalf("refrescos runtime=%d uso=%d", refreshes, usageRefreshes)
+	}
+}
+
+func TestReconcilerIgnoresFloatingResidueForCoverage(t *testing.T) {
+	operation := reservedOperation(t)
+	operation, _ = operation.Transition(core.StateSubmitted, 3000)
+	operation, _ = operation.Transition(core.StateConfirmed, 4000)
+	repo := &fakeOperationRepo{operation: operation}
+	local := &fakeLocalOps{
+		found: true,
+		record: postgres.LocalOperation{
+			UUID: "offer-residue", OfferType: "sell", Coin: "CLASICA",
+			State: "applied", Receive: 10.6,
+		},
+	}
+	fiat := &fakeOperationFiat{after: -1e-13}
+	coverer := &fakeFiatCoverer{}
+	reconciler := &operationReconciler{
+		reader: &fakeOfferReader{offer: qvapay.Offer{Status: "paid"}},
+		repo:   repo, localOps: local, fiat: fiat, coverage: coverer,
+		now: func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+	reconciler.reconcileOne(context.Background(), "op-residue", "offer-residue", "", string(core.StateConfirmed))
+	if coverer.calls != 0 {
+		t.Fatalf("un residuo de coma flotante no debe generar cobertura: %+v", coverer)
 	}
 }

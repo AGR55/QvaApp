@@ -83,7 +83,7 @@ func TestFiatCommandResolvesNameAndKeepsAtomicAdjustment(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
-			writeTestJSON(w, map[string]any{"data": map[string]any{
+			writeTestJSON(w, map[string]any{"version": 1, "data": map[string]any{
 				"hunting": map[string]any{"buyRunning": true, "sellRunning": true},
 				"markets": fiatTestMarkets(),
 			}})
@@ -142,6 +142,9 @@ func TestFiatCommandResolvesNameAndKeepsAtomicAdjustment(t *testing.T) {
 	defer mu.Unlock()
 	if len(configWrites) != 1 {
 		t.Fatalf("escrituras de configuración = %d", len(configWrites))
+	}
+	if configWrites[0]["expectedVersion"] != float64(1) {
+		t.Fatalf("expectedVersion = %#v", configWrites[0]["expectedVersion"])
 	}
 	market := findMarket(asMap(configWrites[0]["config"]), "BANK_CUP")
 	if market["fiatBalance"] != float64(500) {

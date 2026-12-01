@@ -556,3 +556,104 @@ func TestSubmitReservedTransicionaUnaSolaVez(t *testing.T) {
 		t.Fatalf("no debe transicionar dos veces: %v err=%v", submitted, err)
 	}
 }
+
+func TestGuardAndUsageReturnsCommittedFiatUntilLedgerDebitExists(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	ctx := context.Background()
+	const offerUUID = "offer-committed-test"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.fiat_ledger WHERE operation_uuid = $1`, offerUUID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.local_operations WHERE uuid = $1`, offerUUID)
+	})
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.local_operations
+			(uuid, offer_type, coin, amount, receive, rate, state, auto_applied, created_at, updated_at)
+		VALUES ($1, 'sell', 'BANK_CUP', 10, 100, 10, 'applied', true, 1, 1)`,
+		offerUUID); err != nil {
+		t.Fatal(err)
+	}
+	_, usage, err := repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.CommittedFiat["BANK_CUP"].Cmp(decimal.MustParse("100")) != 0 ||
+		usage.CommittedOperations["BANK_CUP"] != 1 {
+		t.Fatalf("fiat comprometido = %+v", usage)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.fiat_ledger
+			(operation_uuid, coin, direction, amount, source, created_at)
+		VALUES ($1, 'BANK_CUP', 'debit', 100, 'prueba', 2)`, offerUUID); err != nil {
+		t.Fatal(err)
+	}
+	_, usage, err = repository.GuardAndUsage(ctx, "event-committed", "other-offer", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.CommittedFiat["BANK_CUP"].Sign() != 0 || usage.CommittedOperations["BANK_CUP"] != 0 {
+		t.Fatalf("el débito ya registrado no debe seguir comprometido: %+v", usage)
+	}
+}
+
+func TestGuardAndUsageCountsReservedCoreOperationAsCommittedFiat(t *testing.T) {
+	pool := coreOperationsSetup(t)
+	repository := postgres.NewCoreOperationRepository(pool)
+	ctx := context.Background()
+	const eventID, offerUUID = "event-reserved-committed", "offer-reserved-committed"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.fiat_ledger WHERE operation_uuid = $1`, offerUUID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.core_operations WHERE operation_id = $1`, eventID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.hunter_events WHERE event_id = $1`, eventID)
+	})
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.hunter_events
+			(event_id, offer_uuid, coin, side, decision, rate, payload_json,
+			 state, attempts, available_at, created_at)
+		VALUES ($1, $2, 'BANK_CUP', 'buy', 'auto_buy', '1', '{}', 'claimed', 1, 1, 1)`,
+		eventID, offerUUID); err != nil {
+		t.Fatal(err)
+	}
+	operation, err := core.NewOperation(eventID, decimal.MustParse("10"), decimal.MustParse("50"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operation.State = core.StateReserved
+	if err := repository.CreateReserved(ctx, operation, offerUUID, "buy"); err != nil {
+		t.Fatal(err)
+	}
+	_, usage, err := repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.CommittedFiat["BANK_CUP"].Cmp(decimal.MustParse("50")) != 0 ||
+		usage.CommittedOperations["BANK_CUP"] != 1 {
+		t.Fatalf("una reserva debe contar como fiat comprometido: %+v", usage)
+	}
+	if submitted, err := repository.SubmitReserved(ctx, eventID, 2); err != nil || !submitted {
+		t.Fatalf("submit = %v err=%v", submitted, err)
+	}
+	if _, err := repository.Transition(ctx, eventID, core.StateConfirmed, 3); err != nil {
+		t.Fatal(err)
+	}
+	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.CommittedFiat["BANK_CUP"].Cmp(decimal.MustParse("50")) != 0 {
+		t.Fatalf("una confirmada sin local_operation debe seguir comprometida: %+v", usage)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO shadow.fiat_ledger
+			(operation_uuid, coin, direction, amount, source, created_at)
+		VALUES ($1, 'BANK_CUP', 'debit', 50, 'prueba', 2)`, offerUUID); err != nil {
+		t.Fatal(err)
+	}
+	_, usage, err = repository.GuardAndUsage(ctx, "other-event", "other-offer", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.CommittedFiat["BANK_CUP"].Sign() != 0 {
+		t.Fatalf("un débito ya registrado no debe seguir comprometido: %+v", usage)
+	}
+}

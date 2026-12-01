@@ -124,6 +124,17 @@ func (consumer *hunterConsumer) invalidateRuntime() {
 	}
 }
 
+// invalidateAfterFiat invalida la configuración y el uso cacheado después de
+// un movimiento de fiat. Así el siguiente evento ve el saldo y el fiat
+// comprometido actualizados sin esperar al refresco periódico.
+func (consumer *hunterConsumer) invalidateAfterFiat() {
+	if consumer == nil {
+		return
+	}
+	consumer.invalidateRuntime()
+	consumer.invalidateUsage()
+}
+
 // applyConfig publica un snapshot nuevo y deja de depender del archivo.
 func (consumer *hunterConsumer) applyConfig(config core.Config) {
 	consumer.configMu.Lock()

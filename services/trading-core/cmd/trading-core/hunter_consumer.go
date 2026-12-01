@@ -162,7 +162,8 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 				fiat:           &runtimeconfig.Repository{Pool: pool},
 				exclusions:     consumer.exclusions,
 				logger:         logger,
-				runtimeRefresh: consumer.invalidateRuntime,
+				runtimeRefresh: consumer.invalidateAfterFiat,
+				usageRefresh:   consumer.invalidateUsage,
 			}
 			logger.Info("conciliador QvaPay habilitado")
 		} else {
@@ -313,7 +314,7 @@ func (consumer *hunterConsumer) run(ctx context.Context) {
 		if err := coverer.Load(ctx); err != nil {
 			consumer.logger.Warn("no se pudieron recuperar coberturas fiat pendientes", "error", err)
 		}
-		coverer.SetOnCredit(consumer.invalidateRuntime)
+		coverer.SetOnCredit(consumer.invalidateAfterFiat)
 		consumer.coverer = coverer
 		if consumer.reconciler != nil {
 			consumer.reconciler.coverage = coverer
@@ -819,12 +820,19 @@ func (consumer *hunterConsumer) consumeParsed(
 	nowMS := postgres.NowMS()
 	dayStart := nowMS - nowMS%86_400_000
 	guard, usage, guardErr := consumer.guardAndUsage(ctx, event.EventID, payload.OfferUUID, dayStart)
-	riskBalance, executionBalance := consumer.executionBalances(payload.Side, usage)
-	if guardErr != nil && consumer.logger != nil {
-		consumer.logger.Warn("no se pudo comprobar la guarda de la oferta",
-			"event_id", event.EventID, "error", guardErr)
+	if guardErr != nil {
+		// Sin guarda ni uso no se puede decidir con seguridad: el evento se
+		// reintenta en vez de aplicar con fiat/exposición desconocidos.
+		consumer.failed.Add(1)
+		_ = repository.Fail(ctx, event.EventID, event.Attempts, postgres.NowMS(), guardErr.Error())
+		if consumer.logger != nil {
+			consumer.logger.Warn("guarda de oferta no disponible; evento aplazado",
+				"event_id", event.EventID, "error", guardErr)
+		}
+		return
 	}
-	if guardErr == nil && guard.EventExists {
+	riskBalance, executionBalance := consumer.executionBalances(payload.Side, usage)
+	if guard.EventExists {
 		// El evento ya tiene su operación: un procesamiento anterior la reservó y
 		// no llegó a escribir la decisión. Se completa esa auditoría sin volver a
 		// reservar ni a enviar a QvaPay.
@@ -842,7 +850,7 @@ func (consumer *hunterConsumer) consumeParsed(
 		consumer.recoverDecision(ctx, repository, event, payload, existing)
 		return
 	}
-	if guardErr == nil && guard.OfferActive {
+	if guard.OfferActive {
 		consumer.persistBlockedEvent(ctx, repository, event, payload,
 			"Ya existe una operación activa para esta oferta", nowMS)
 		return
@@ -1176,6 +1184,10 @@ func sizePayloadAmount(
 	orderMin, _ := decimal.Parse(strings.TrimSpace(payload.OrderMin))
 	orderMax, _ := decimal.Parse(strings.TrimSpace(payload.OrderMax))
 	fiatAvailable := config.FiatAvailable(payload.Coin)
+	fiatAvailable = fiatAvailable.Sub(usage.CommittedFiatCost(payload.Coin, market.OutgoingFee))
+	if fiatAvailable.Sign() < 0 {
+		fiatAvailable = decimal.Zero()
+	}
 	size, err := core.SizeTake(core.TakeInput{
 		AvailableQusd:     available,
 		OrderMin:          orderMin,

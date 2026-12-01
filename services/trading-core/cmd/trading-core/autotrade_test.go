@@ -245,6 +245,13 @@ func TestSizePayloadAmount(t *testing.T) {
 	}
 
 	config.Fiat["CLASICA"] = decimal.MustParse("1000")
+	amount, receive, sized, _ = sizePayloadAmount(payload, config,
+		core.Usage{CommittedFiat: map[string]decimal.Value{"CLASICA": decimal.MustParse("900")}},
+		decimal.MustParse("1.33"))
+	if !sized || amount.Cmp(decimal.MustParse("75.18")) != 0 || receive.Cmp(decimal.MustParse("99.9894")) != 0 {
+		t.Fatalf("fiat comprometido: amount=%s receive=%s sized=%v", amount.Compact(), receive.Compact(), sized)
+	}
+
 	config.Markets["CLASICA"] = core.Market{Code: "CLASICA", Active: true, PurchaseMaxQusd: decimal.MustParse("4")}
 	amount, _, _, _ = sizePayloadAmount(payload, config, core.Usage{}, decimal.MustParse("1.33"))
 	if amount.Sign() != 0 {

@@ -129,3 +129,32 @@ func TestDecideSellRestaExposicionDeVentasActivas(t *testing.T) {
 		t.Fatalf("resultado inesperado: %+v", result)
 	}
 }
+
+func TestDecideSubtractsCommittedFiat(t *testing.T) {
+	config := configForTest(t)
+	config.Fiat["BANK_CUP"] = decimal.MustParse("10000")
+	config.Markets["BANK_CUP"] = Market{
+		Code: "BANK_CUP", Active: true, BuyMaxRate: decimal.MustParse("1200"),
+		SellMinRate: decimal.MustParse("1500"), PurchaseMaxQusd: decimal.MustParse("50"),
+		HuntBuy: true, HuntSell: true,
+	}
+	event := Event{
+		OfferUUID: "offer-committed", Coin: "BANK_CUP", Side: "buy", Decision: "auto_buy",
+		Amount: decimal.MustParse("6"), Receive: decimal.MustParse("7200"), Rate: decimal.MustParse("1200"),
+	}
+	allowed, err := Decide(event, config, decimal.MustParse("100"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allowed.Allowed {
+		t.Fatalf("sin fiat comprometido debía permitir: %+v", allowed)
+	}
+	event.Usage.CommittedFiat = map[string]decimal.Value{"BANK_CUP": decimal.MustParse("5000")}
+	blocked, err := Decide(event, config, decimal.MustParse("100"), 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocked.Allowed || blocked.Kind != "blocked" {
+		t.Fatalf("con fiat comprometido debía bloquear: %+v", blocked)
+	}
+}

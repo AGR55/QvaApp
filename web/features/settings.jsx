@@ -73,11 +73,13 @@ export function Settings({ initialConfig, initialRevisions, onChanged }) {
     "Revisión de límites y mercados desde la mesa de operaciones",
   );
   const [status, setStatus] = useState(initialConfig ? "" : "Cargando configuración…");
+  const [version, setVersion] = useState(undefined);
   const closeReview = useCallback(() => setReviewing(false), []);
 
   const load = async () => {
     try {
       const configPayload = await requestJson("/api/config");
+      setVersion(configPayload.version);
       setSaved(configPayload.data);
       setDraft(structuredClone(configPayload.data));
       setStatus("");
@@ -94,7 +96,8 @@ export function Settings({ initialConfig, initialRevisions, onChanged }) {
     }
   };
   useEffect(() => {
-    if (!initialConfig) void load();
+    // Aun con configuración inicial, se necesita la versión para el CAS.
+    void load();
   }, []);
 
   const changes = useMemo(() => diffConfig(saved, draft), [saved, draft]);
@@ -204,6 +207,10 @@ export function Settings({ initialConfig, initialRevisions, onChanged }) {
       markets: current.markets.filter((_, position) => position !== index),
     }));
   const save = async () => {
+    if (!version) {
+      setStatus("Falta la versión de la configuración; recarga antes de guardar.");
+      return;
+    }
     setStatus("Guardando revisión…");
     try {
       await requestJson("/api/config", {
@@ -212,6 +219,7 @@ export function Settings({ initialConfig, initialRevisions, onChanged }) {
         body: JSON.stringify({
           config: draft,
           reason,
+          expectedVersion: version,
         }),
       });
       setReviewing(false);
@@ -219,6 +227,11 @@ export function Settings({ initialConfig, initialRevisions, onChanged }) {
       await onChanged?.();
       setStatus("Configuración activa y auditada.");
     } catch (error) {
+      if (error?.status === 409) {
+        setStatus("La configuración cambió desde que la cargaste. Se recargó; revisa de nuevo.");
+        await load();
+        return;
+      }
       setStatus(error instanceof Error ? error.message : "No se pudo guardar.");
     }
   };

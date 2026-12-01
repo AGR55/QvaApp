@@ -143,6 +143,22 @@ type Usage struct {
 	// SellQusdExposure es el QUSD comprometido en ventas activas. Se descuenta
 	// del saldo disponible para no sobrevender el mismo capital.
 	SellQusdExposure decimal.Value
+	// CommittedFiat es el fiat ya gastado por compras aplicadas cuyo débito
+	// todavía no está en el libro. Se resta del fiat disponible.
+	CommittedFiat map[string]decimal.Value
+	// CommittedOperations es el número de operaciones de CommittedFiat para
+	// añadir la comisión fija de salida de cada una.
+	CommittedOperations map[string]int
+}
+
+// CommittedFiatCost devuelve el fiat comprometido de un mercado incluyendo la
+// comisión fija por operación.
+func (usage Usage) CommittedFiatCost(coin string, fee decimal.Value) decimal.Value {
+	committed := usage.CommittedFiat[coin]
+	if count := usage.CommittedOperations[coin]; count > 0 && fee.Sign() > 0 {
+		committed = committed.Add(fee.Mul(decimal.FromInt(int64(count))))
+	}
+	return committed
 }
 
 // Result es la decisión del core shadow.
@@ -233,7 +249,13 @@ func Decide(event Event, config Config, qusdBalance decimal.Value, nowMS int64) 
 	}
 	// Un saldo declarado puede quedar negativo tras regularizar pagos
 	// históricos. Para el riesgo eso significa cero disponible, no un error.
+	// El fiat ya comprometido por compras aplicadas aún no debitadas también
+	// se descuenta para no comprometer el mismo dinero dos veces.
 	fiatAvailable := config.FiatAvailable(event.Coin)
+	fiatAvailable = fiatAvailable.Sub(event.Usage.CommittedFiatCost(event.Coin, market.OutgoingFee))
+	if fiatAvailable.Sign() < 0 {
+		fiatAvailable = decimal.Zero()
+	}
 	context := riskpolicy.Context{
 		Now: now,
 		Opportunity: riskpolicy.Opportunity{

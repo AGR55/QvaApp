@@ -1289,9 +1289,12 @@ func (runtime *telegramRuntime) setMarketNumber(ctx context.Context, args []stri
 	if err != nil || value < 0 {
 		return "❌ Importe inválido.", mainMenu()
 	}
-	config, err := runtime.edge.config(ctx)
+	config, version, err := runtime.edge.configWithVersion(ctx)
 	if err != nil {
 		return "❌ " + err.Error(), mainMenu()
+	}
+	if version <= 0 {
+		return "❌ No se pudo leer la versión de la configuración.", mainMenu()
 	}
 	market, err := resolveMarketReference(config, reference)
 	if err != nil {
@@ -1300,7 +1303,7 @@ func (runtime *telegramRuntime) setMarketNumber(ctx context.Context, args []stri
 	code := asString(market["code"])
 	market[field] = value
 	if err := runtime.edge.send(ctx, http.MethodPut, "/api/config", map[string]any{
-		"config": config, "reason": "Telegram " + label,
+		"config": config, "reason": "Telegram " + label, "expectedVersion": version,
 	}); err != nil {
 		return "❌ " + err.Error(), mainMenu()
 	}

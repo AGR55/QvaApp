@@ -26,6 +26,22 @@ func (store *fakeAdminConfigStore) Load(context.Context) (runtimeconfig.Config, 
 	return store.config, store.version, nil
 }
 
+func (store *fakeAdminConfigStore) SaveWithOptions(_ context.Context, config runtimeconfig.Config, reason, actor string, now time.Time, options runtimeconfig.SaveOptions) (int64, error) {
+	if options.ExpectedVersion > 0 && options.ExpectedVersion != store.version {
+		return 0, runtimeconfig.ErrVersionConflict
+	}
+	if options.PreserveFiat {
+		for index := range config.Markets {
+			for _, current := range store.config.Markets {
+				if current.Code == config.Markets[index].Code {
+					config.Markets[index].FiatBalance = current.FiatBalance
+				}
+			}
+		}
+	}
+	return store.Save(context.Background(), config, reason, actor, now)
+}
+
 func (store *fakeAdminConfigStore) Save(_ context.Context, config runtimeconfig.Config, reason, actor string, now time.Time) (int64, error) {
 	store.saves++
 	store.config = config
@@ -155,7 +171,7 @@ func TestConfigAdminAPIReadAndAuth(t *testing.T) {
 
 func TestConfigAdminAPISaveConfigRequiresCSRFAndOrigin(t *testing.T) {
 	api, store, _, cookie, csrf := newConfigAdminTestAPI(t)
-	body := `{"config":{"version":3,"qusdReserve":0,"maxOpenOffers":5,"hunting":{"buyRunning":true,"sellRunning":false},"automation":{"scanIntervalSeconds":5,"autoCancelMinutes":60,"offerRefreshIntervalMinutes":4,"offerRefreshSpacingSeconds":10,"priceGuardPercent":20,"welcomeMessage":"hola"},"risk":{"maxQusdPerOperation":100,"maxConcurrentQusdExposure":100,"maxDailyAppliedQusd":100,"maxConcurrentOperations":2,"minQusdReserve":0,"maxQuoteAgeSeconds":30,"minExpectedMarginPercent":0,"maxSlippagePercent":10,"maxConsecutiveErrors":3,"marketCooldownSeconds":10,"counterpartyCooldownSeconds":10,"reviewedAt":null},"markets":[]},"reason":"cambio"}`
+	body := `{"config":{"version":3,"qusdReserve":0,"maxOpenOffers":5,"hunting":{"buyRunning":true,"sellRunning":false},"automation":{"scanIntervalSeconds":5,"autoCancelMinutes":60,"offerRefreshIntervalMinutes":4,"offerRefreshSpacingSeconds":10,"priceGuardPercent":20,"welcomeMessage":"hola"},"risk":{"maxQusdPerOperation":100,"maxConcurrentQusdExposure":100,"maxDailyAppliedQusd":100,"maxConcurrentOperations":2,"minQusdReserve":0,"maxQuoteAgeSeconds":30,"minExpectedMarginPercent":0,"maxSlippagePercent":10,"maxConsecutiveErrors":3,"marketCooldownSeconds":10,"counterpartyCooldownSeconds":10,"reviewedAt":null},"markets":[]},"reason":"cambio","expectedVersion":1}`
 	if got := configAdminDo(api, http.MethodPut, configAdminPath, body, cookie, "", "https://panel.example"); got.Code != http.StatusForbidden {
 		t.Fatalf("sin CSRF: %d", got.Code)
 	}
@@ -294,5 +310,68 @@ func TestConfigAdminAPIAdjustFiatComposesAndRejectsNegative(t *testing.T) {
 	recorder = configAdminDo(api, http.MethodPost, configAdminFiatPath, body, cookie, "", "https://panel.example")
 	if recorder.Code != http.StatusForbidden {
 		t.Fatalf("sin CSRF = %d", recorder.Code)
+	}
+}
+
+func TestConfigAdminAPIRequiresVersionAndRejectsStaleWrites(t *testing.T) {
+	api, store, _, cookie, csrf := newConfigAdminTestAPI(t)
+	body := `{"config":{"version":3,"qusdReserve":0,"maxOpenOffers":5,"hunting":{"buyRunning":true,"sellRunning":false},"automation":{"scanIntervalSeconds":5,"autoCancelMinutes":60,"offerRefreshIntervalMinutes":4,"offerRefreshSpacingSeconds":10,"priceGuardPercent":20,"welcomeMessage":"hola"},"risk":{"maxQusdPerOperation":100,"maxConcurrentQusdExposure":100,"maxDailyAppliedQusd":100,"maxConcurrentOperations":2,"minQusdReserve":0,"maxQuoteAgeSeconds":30,"minExpectedMarginPercent":0,"maxSlippagePercent":10,"maxConsecutiveErrors":3,"marketCooldownSeconds":10,"counterpartyCooldownSeconds":10,"reviewedAt":null},"markets":[]},"reason":"cambio"}`
+	if got := configAdminDo(api, http.MethodPut, configAdminPath, body, cookie, csrf, "https://panel.example"); got.Code != http.StatusBadRequest {
+		t.Fatalf("sin expectedVersion = %d", got.Code)
+	}
+	stale := strings.Replace(body, `"reason":"cambio"`, `"reason":"cambio","expectedVersion":1`, 1)
+	if got := configAdminDo(api, http.MethodPut, configAdminPath, stale, cookie, csrf, "https://panel.example"); got.Code != http.StatusNoContent {
+		t.Fatalf("versión correcta = %d (%s)", got.Code, got.Body.String())
+	}
+	if store.saves != 1 {
+		t.Fatalf("saves = %d", store.saves)
+	}
+	staleAgain := strings.Replace(body, `"reason":"cambio"`, `"reason":"cambio","expectedVersion":1`, 1)
+	if got := configAdminDo(api, http.MethodPut, configAdminPath, staleAgain, cookie, csrf, "https://panel.example"); got.Code != http.StatusConflict {
+		t.Fatalf("versión vieja = %d (%s)", got.Code, got.Body.String())
+	}
+	if store.saves != 1 {
+		t.Fatalf("una escritura vieja no debe guardar: %d", store.saves)
+	}
+}
+
+func TestConfigAdminAPIPartialWritePreservesFiat(t *testing.T) {
+	api, store, _, cookie, csrf := newConfigAdminTestAPI(t)
+	for index := range store.config.Markets {
+		if store.config.Markets[index].Code == "BANK_CUP" {
+			store.config.Markets[index].FiatBalance = 321
+		}
+	}
+	body := `{"market":{"code":"BANK_CUP","buyMaxRate":1234}}`
+	if got := configAdminDo(api, http.MethodPut, configAdminHuntingPath, body, cookie, csrf, "https://panel.example"); got.Code != http.StatusNoContent {
+		t.Fatalf("status = %d (%s)", got.Code, got.Body.String())
+	}
+	for _, market := range store.config.Markets {
+		if market.Code != "BANK_CUP" {
+			continue
+		}
+		if market.BuyMaxRate != 1234 {
+			t.Fatalf("tasa = %v", market.BuyMaxRate)
+		}
+		if market.FiatBalance != 321 {
+			t.Fatalf("la escritura parcial pisó el fiat: %v", market.FiatBalance)
+		}
+	}
+}
+
+func TestConfigAdminAPIReadConfigIncludesVersion(t *testing.T) {
+	api, _, _, cookie, _ := newConfigAdminTestAPI(t)
+	recorder := configAdminDo(api, http.MethodGet, configAdminPath, "", cookie, "", "")
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d", recorder.Code)
+	}
+	var payload struct {
+		Version int64 `json:"version"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Version != 1 {
+		t.Fatalf("version = %d", payload.Version)
 	}
 }

@@ -532,3 +532,62 @@ func TestRepositoryRecordsNegativeOperationAndCoverCreditIdempotently(t *testing
 		t.Fatalf("saldo final = %+v err=%v", loaded.Markets[0].FiatBalance, err)
 	}
 }
+
+func TestSaveWithOptionsPreservesFiatAndRejectsStaleVersion(t *testing.T) {
+	pool := repositorySetup(t)
+	repository := &runtimeconfig.Repository{Pool: pool}
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	if err := repository.Seed(ctx, validConfig(), now); err != nil {
+		t.Fatal(err)
+	}
+
+	incoming := validConfig()
+	incoming.MaxOpenOffers = 7
+	incoming.Markets[0].FiatBalance = 999
+	version, err := repository.SaveWithOptions(ctx, incoming, "edición parcial", "test", now.Add(time.Minute),
+		runtimeconfig.SaveOptions{PreserveFiat: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, loadedVersion, err := repository.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 || loadedVersion != 2 || loaded.MaxOpenOffers != 7 {
+		t.Fatalf("version=%d/%d max=%d", version, loadedVersion, loaded.MaxOpenOffers)
+	}
+	if loaded.Markets[0].FiatBalance != 100 {
+		t.Fatalf("la escritura parcial pisó el fiat: %v", loaded.Markets[0].FiatBalance)
+	}
+
+	explicit := validConfig()
+	explicit.Markets[0].FiatBalance = 50
+	explicit.MaxOpenOffers = 8
+	version, err = repository.SaveWithOptions(ctx, explicit, "edición con fiat", "test", now.Add(2*time.Minute),
+		runtimeconfig.SaveOptions{ExpectedVersion: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded, loadedVersion, err = repository.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if version != 3 || loadedVersion != 3 || loaded.Markets[0].FiatBalance != 50 {
+		t.Fatalf("version=%d/%d fiat=%v", version, loadedVersion, loaded.Markets[0].FiatBalance)
+	}
+
+	stale := validConfig()
+	stale.Markets[0].FiatBalance = 1
+	if _, err := repository.SaveWithOptions(ctx, stale, "panel viejo", "test", now.Add(3*time.Minute),
+		runtimeconfig.SaveOptions{ExpectedVersion: 2}); !errors.Is(err, runtimeconfig.ErrVersionConflict) {
+		t.Fatalf("se esperaba ErrVersionConflict, fue %v", err)
+	}
+	loaded, loadedVersion, err = repository.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedVersion != 3 || loaded.Markets[0].FiatBalance != 50 {
+		t.Fatalf("la versión vieja alteró el fiat: version=%d fiat=%v", loadedVersion, loaded.Markets[0].FiatBalance)
+	}
+}

@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -194,6 +195,7 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 ) (OfferGuard, core.Usage, error) {
 	var guard OfferGuard
 	var exposureText, dailyText, sellText string
+	var committedFiatJSON, committedOpsJSON []byte
 	var active int64
 	// El uso solo lee estados activos (pequeño). La guarda de la oferta usa el
 	// índice (offer_uuid, state), así no recorre el histórico de confirmadas. El
@@ -209,6 +211,57 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 			SELECT COALESCE(SUM(qusd_amount::numeric), 0) AS total
 			FROM shadow.core_operations
 			WHERE state IN ('confirmed', 'reconciled') AND updated_at >= $3
+		),
+		committed AS (
+			SELECT coin, SUM(fiat) AS fiat, COUNT(*) AS operations
+			FROM (
+				-- Reservas todavía no aplicadas.
+				SELECT COALESCE(e.coin, l.coin, '') AS coin,
+				       o.fiat_amount::numeric AS fiat
+				FROM shadow.core_operations o
+				LEFT JOIN shadow.hunter_events e ON e.event_id = o.operation_id
+				LEFT JOIN shadow.local_operations l ON l.uuid = o.offer_uuid
+				WHERE o.side = 'buy'
+				  AND (
+				    o.state IN ('reserved', 'submitted', 'uncertain')
+				    OR (o.state = 'confirmed' AND l.uuid IS NULL)
+				  )
+				  AND NOT EXISTS (
+				    SELECT 1 FROM shadow.fiat_ledger f
+				    WHERE f.operation_uuid = COALESCE(NULLIF(o.order_uuid, ''), o.offer_uuid)
+				       OR f.operation_uuid = o.offer_uuid
+				  )
+				UNION ALL
+				-- Confirmadas aplicadas cuyo débito aún no llegó al libro.
+				SELECT COALESCE(e.coin, l.coin, '') AS coin,
+				       o.fiat_amount::numeric AS fiat
+				FROM shadow.local_operations l
+				JOIN shadow.core_operations o ON o.offer_uuid = l.uuid
+				LEFT JOIN shadow.hunter_events e ON e.event_id = o.operation_id
+				WHERE o.side = 'buy'
+				  AND o.state = 'confirmed'
+				  AND l.state IN ('applied', 'acknowledged', 'paid', 'uncertain')
+				  AND NOT EXISTS (
+				    SELECT 1 FROM shadow.fiat_ledger f
+				    WHERE f.operation_uuid = COALESCE(NULLIF(o.order_uuid, ''), o.offer_uuid)
+				       OR f.operation_uuid = o.offer_uuid
+				  )
+				UNION ALL
+				-- Operaciones locales heredadas sin core_operation.
+				SELECT l.coin, l.receive::numeric
+				FROM shadow.local_operations l
+				LEFT JOIN shadow.core_operations o ON o.offer_uuid = l.uuid
+				WHERE o.operation_id IS NULL
+				  AND l.offer_type = 'sell'
+				  AND l.state IN ('applied', 'acknowledged', 'paid')
+				  AND NOT EXISTS (
+				    SELECT 1 FROM shadow.fiat_ledger f
+				    WHERE f.operation_uuid = COALESCE(NULLIF(l.order_uuid, ''), l.uuid)
+				       OR f.operation_uuid = l.uuid
+				  )
+			) rows
+			WHERE coin <> ''
+			GROUP BY coin
 		)
 		SELECT
 			EXISTS (SELECT 1 FROM shadow.core_operations WHERE operation_id = $1),
@@ -225,9 +278,12 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 			(SELECT COALESCE(SUM(qusd_amount::numeric), 0)::text FROM active),
 			(SELECT total FROM daily)::text,
 			(SELECT COUNT(*) FROM active),
-			(SELECT COALESCE(SUM(qusd_amount::numeric) FILTER (WHERE side = 'sell'), 0)::text FROM active)`,
+			(SELECT COALESCE(SUM(qusd_amount::numeric) FILTER (WHERE side = 'sell'), 0)::text FROM active),
+			(SELECT COALESCE(jsonb_object_agg(coin, fiat::text), '{}'::jsonb) FROM committed),
+			(SELECT COALESCE(jsonb_object_agg(coin, operations), '{}'::jsonb) FROM committed)`,
 		eventID, offerUUID, dailySinceMS,
-	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText)
+	).Scan(&guard.EventExists, &guard.OfferActive, &exposureText, &dailyText, &active, &sellText,
+		&committedFiatJSON, &committedOpsJSON)
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, err
 	}
@@ -243,12 +299,38 @@ func (repository *CoreOperationRepository) GuardAndUsage(
 	if err != nil {
 		return OfferGuard{}, core.Usage{}, fmt.Errorf("exposición de venta inválida: %w", err)
 	}
+	committedFiat, err := parseCommittedFiat(committedFiatJSON)
+	if err != nil {
+		return OfferGuard{}, core.Usage{}, err
+	}
+	committedOps := map[string]int{}
+	if err := json.Unmarshal(committedOpsJSON, &committedOps); err != nil {
+		return OfferGuard{}, core.Usage{}, fmt.Errorf("operaciones fiat comprometidas inválidas: %w", err)
+	}
 	return guard, core.Usage{
 		ConcurrentQusdExposure: exposure,
 		DailyAppliedQusd:       daily,
 		ActiveOperations:       decimal.FromInt(active),
 		SellQusdExposure:       sell,
+		CommittedFiat:          committedFiat,
+		CommittedOperations:    committedOps,
 	}, nil
+}
+
+func parseCommittedFiat(raw []byte) (map[string]decimal.Value, error) {
+	values := map[string]string{}
+	if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, fmt.Errorf("fiat comprometido inválido: %w", err)
+	}
+	result := make(map[string]decimal.Value, len(values))
+	for coin, text := range values {
+		value, err := decimal.Parse(text)
+		if err != nil {
+			return nil, fmt.Errorf("fiat comprometido inválido para %s: %w", coin, err)
+		}
+		result[coin] = value
+	}
+	return result, nil
 }
 
 // DecisionExists indica si la auditoría de decisión ya está escrita.

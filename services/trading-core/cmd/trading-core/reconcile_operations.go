@@ -48,6 +48,7 @@ type operationReconciler struct {
 	fiat           operationFiat
 	coverage       fiatCoverer
 	runtimeRefresh func()
+	usageRefresh   func()
 	exclusions     operationExclusionStore
 	logger         *slog.Logger
 	now            func() time.Time
@@ -66,6 +67,9 @@ type staleBackoff struct {
 const (
 	staleReconcileMin = 30 * time.Second
 	staleReconcileMax = 15 * time.Minute
+	// fiatCoverEpsilon ignora residuos de punto flotante; un faltante real de
+	// una unidad mínima de fiat sí genera cobertura.
+	fiatCoverEpsilon = 1e-8
 )
 
 // staleDue indica si una operación confirmada estancada debe releerse ahora.
@@ -287,7 +291,7 @@ func (reconciler *operationReconciler) reconcileOne(
 				// esperamos al refresco periódico de 10 s.
 				reconciler.runtimeRefresh()
 			}
-			if fiatResult.Applied && fiatResult.After < 0 {
+			if fiatResult.Applied && fiatResult.After < -fiatCoverEpsilon {
 				missing, parseErr := decimal.Parse(strconv.FormatFloat(-fiatResult.After, 'f', -1, 64))
 				if parseErr == nil && missing.Sign() > 0 {
 					if reconciler.coverage != nil {
@@ -313,9 +317,13 @@ func (reconciler *operationReconciler) reconcileOne(
 			case "open", "cancelled", "canceled", "rejected":
 				localState = "cancelled"
 			}
-			if err := reconciler.localOps.SetState(ctx, offerUUID, localState, now); err != nil &&
-				reconciler.logger != nil {
-				reconciler.logger.Warn("no se pudo actualizar el estado local", "operation_id", operationID, "error", err)
+			if err := reconciler.localOps.SetState(ctx, offerUUID, localState, now); err != nil {
+				if reconciler.logger != nil {
+					reconciler.logger.Warn("no se pudo actualizar el estado local", "operation_id", operationID, "error", err)
+				}
+			} else if reconciler.usageRefresh != nil {
+				// Cambiar applied/paid/cancelled altera el fiat comprometido.
+				reconciler.usageRefresh()
 			}
 		}
 	}

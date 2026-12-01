@@ -31,7 +31,7 @@ const (
 // AdminConfigStore es la persistencia de configuración usada por el panel.
 type AdminConfigStore interface {
 	Load(ctx context.Context) (runtimeconfig.Config, int64, error)
-	Save(ctx context.Context, config runtimeconfig.Config, reason, actor string, now time.Time) (int64, error)
+	SaveWithOptions(ctx context.Context, config runtimeconfig.Config, reason, actor string, now time.Time, options runtimeconfig.SaveOptions) (int64, error)
 	Revisions(ctx context.Context, limit int) ([]runtimeconfig.Revision, error)
 }
 
@@ -60,7 +60,8 @@ type ConfigAdminAPI struct {
 }
 
 type configAdminEnvelope struct {
-	Data any `json:"data"`
+	Data    any   `json:"data"`
+	Version int64 `json:"version,omitempty"`
 }
 
 type configAdminRevision struct {
@@ -198,7 +199,7 @@ func (api *ConfigAdminAPI) mutationAllowed(w http.ResponseWriter, r *http.Reques
 func (api *ConfigAdminAPI) readConfig(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	config, _, err := api.Config.Load(ctx)
+	config, version, err := api.Config.Load(ctx)
 	if errors.Is(err, runtimeconfig.ErrNotFound) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "La configuración aún no está inicializada."})
 		return
@@ -207,7 +208,7 @@ func (api *ConfigAdminAPI) readConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "No se pudo leer la configuración."})
 		return
 	}
-	writeJSON(w, http.StatusOK, configAdminEnvelope{Data: config})
+	writeJSON(w, http.StatusOK, configAdminEnvelope{Data: config, Version: version})
 }
 
 func (api *ConfigAdminAPI) readRevisions(w http.ResponseWriter, r *http.Request) {
@@ -247,8 +248,9 @@ func (api *ConfigAdminAPI) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var wrapper struct {
-		Config json.RawMessage `json:"config"`
-		Reason string          `json:"reason"`
+		Config          json.RawMessage `json:"config"`
+		Reason          string          `json:"reason"`
+		ExpectedVersion int64           `json:"expectedVersion"`
 	}
 	configRaw := payload
 	reason := "Configuración actualizada desde el panel"
@@ -263,11 +265,17 @@ func (api *ConfigAdminAPI) saveConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Configuración inválida."})
 		return
 	}
+	if wrapper.ExpectedVersion <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "Falta expectedVersion; recarga la configuración antes de guardar.",
+		})
+		return
+	}
 	now := api.now()
 	config = runtimeconfig.Normalize(config, now)
 	reviewedAt := now.UnixMilli()
 	config.Risk.ReviewedAt = &reviewedAt
-	api.persistConfig(w, r, config, reason)
+	api.persistConfig(w, r, config, reason, wrapper.ExpectedVersion, false)
 }
 
 func (api *ConfigAdminAPI) saveHunting(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +323,7 @@ func (api *ConfigAdminAPI) saveHunting(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	api.persistConfig(w, r, config, "Cacería actualizada desde el panel")
+	api.persistConfig(w, r, config, "Cacería actualizada desde el panel", 0, true)
 }
 
 func (api *ConfigAdminAPI) saveStrategy(w http.ResponseWriter, r *http.Request) {
@@ -359,7 +367,7 @@ func (api *ConfigAdminAPI) saveStrategy(w http.ResponseWriter, r *http.Request) 
 		config.QusdReserve = *body.Reserve
 		config.Risk.MinQusdReserve = *body.Reserve
 	}
-	api.persistConfig(w, r, config, "Estrategia actualizada desde el panel")
+	api.persistConfig(w, r, config, "Estrategia actualizada desde el panel", 0, true)
 }
 
 func (api *ConfigAdminAPI) saveControl(w http.ResponseWriter, r *http.Request) {
@@ -478,7 +486,14 @@ func (api *ConfigAdminAPI) adjustFiat(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 
-func (api *ConfigAdminAPI) persistConfig(w http.ResponseWriter, r *http.Request, config runtimeconfig.Config, reason string) {
+func (api *ConfigAdminAPI) persistConfig(
+	w http.ResponseWriter,
+	r *http.Request,
+	config runtimeconfig.Config,
+	reason string,
+	expectedVersion int64,
+	preserveFiat bool,
+) {
 	now := api.now()
 	config = runtimeconfig.Normalize(config, now)
 	reviewedAt := now.UnixMilli()
@@ -492,7 +507,17 @@ func (api *ConfigAdminAPI) persistConfig(w http.ResponseWriter, r *http.Request,
 	if strings.TrimSpace(reason) == "" {
 		reason = "Configuración actualizada desde el panel"
 	}
-	if _, err := api.Config.Save(ctx, config, reason, "panel", now); err != nil {
+	_, err := api.Config.SaveWithOptions(ctx, config, reason, "panel", now, runtimeconfig.SaveOptions{
+		ExpectedVersion: expectedVersion,
+		PreserveFiat:    preserveFiat,
+	})
+	switch {
+	case errors.Is(err, runtimeconfig.ErrVersionConflict):
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": "La configuración cambió desde que la cargaste. Recarga antes de guardar.",
+		})
+		return
+	case err != nil:
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "No se pudo guardar la configuración."})
 		return
 	}
