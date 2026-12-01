@@ -87,6 +87,18 @@ applied=$(curl -sS http://127.0.0.1:8090/metrics | awk '/^trading_core_autotrade
 echo "       aplicaciones reales desde el arranque: ${applied:-?}"
 fiat_rows=$("${PSQL[@]}" "select count(*) from shadow.fiat_ledger;" | tr -d '[:space:]')
 echo "       movimientos fiat registrados: ${fiat_rows:-?}"
+negative_fiat=$("${PSQL[@]}" "select string_agg(m->>'code', ',' order by m->>'code') from shadow.runtime_config, jsonb_array_elements(config_json->'markets') m where (m->>'fiatBalance')::numeric < -0.01;" | tr -d '[:space:]')
+if [[ -z "$negative_fiat" ]]; then
+  pass "sin fiat propio negativo"
+else
+  fail "fiat propio negativo: $negative_fiat"
+fi
+cover_pending=$(curl -sS http://127.0.0.1:8090/metrics | awk '/^trading_core_magda_cover_pending /{print $2}')
+if [[ -n "$cover_pending" ]] && (( cover_pending > 0 )); then
+  warn "coberturas fiat pendientes: $cover_pending"
+else
+  pass "sin coberturas fiat pendientes"
+fi
 
 echo "== backup y disco"
 latest=$(find /opt/qvaapply/data/backups -maxdepth 1 -name 'qvaapply-*.sqlite' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
