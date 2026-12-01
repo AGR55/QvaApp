@@ -46,6 +46,10 @@ const (
 	// pollTickInterval es la resolución del planificador. El intervalo real
 	// de poll lo fija la configuración runtime y puede ser mayor.
 	pollTickInterval = 500 * time.Millisecond
+	// Los promedios se refrescan en segundo plano. El lector SSE nunca espera
+	// por QvaPay: usa la última copia hasta este límite.
+	averagesRefreshAfter = 4 * time.Minute
+	averagesMaxStale     = 15 * time.Minute
 	// pollTimeout acota cada ciclo completo: ofertas y promedios.
 	pollTimeout = 30 * time.Second
 )
@@ -81,6 +85,7 @@ type pollResult struct {
 type source interface {
 	Fetch(context.Context) ([]qvapay.Offer, map[string]qvapay.Average, error)
 	Averages(context.Context) (map[string]qvapay.Average, error)
+	AveragesCached() (map[string]qvapay.Average, error)
 }
 
 // offerTarget identifica una consulta de listado válida para best_rate: QvaPay
@@ -319,24 +324,15 @@ func offerHasIdentity(offer qvapay.Offer, uuid string) bool {
 
 func (source *qvapaySource) Averages(ctx context.Context) (map[string]qvapay.Average, error) {
 	source.mu.Lock()
+	averages := source.averages
 	age := time.Since(source.averagesAt)
-	if len(source.averages) > 0 && age < 5*time.Minute {
-		averages := source.averages
-		if !source.refreshing && age > 4*time.Minute {
+	if len(averages) > 0 {
+		if !source.refreshing && age >= averagesRefreshAfter {
 			source.refreshing = true
 			go source.refreshAverages()
 		}
 		source.mu.Unlock()
 		return averages, nil
-	}
-	if len(source.averages) > 0 {
-		if source.refreshing {
-			source.mu.Unlock()
-			return nil, errors.New("promedios vencidos; actualización en curso")
-		}
-		source.refreshing = true
-		source.mu.Unlock()
-		return source.fetchFreshAverages(ctx)
 	}
 	if source.refreshing {
 		source.mu.Unlock()
@@ -345,6 +341,41 @@ func (source *qvapaySource) Averages(ctx context.Context) (map[string]qvapay.Ave
 	source.refreshing = true
 	source.mu.Unlock()
 	return source.fetchFreshAverages(ctx)
+}
+
+// AveragesCached es la variante del lector SSE: nunca hace I/O. Devuelve la
+// última copia y lanza el refresco en segundo plano; si la copia supera el
+// límite de seguridad, rechaza el evento.
+func (source *qvapaySource) AveragesCached() (map[string]qvapay.Average, error) {
+	source.mu.Lock()
+	averages := source.averages
+	age := time.Since(source.averagesAt)
+	if len(averages) > 0 {
+		if !source.refreshing && age >= averagesRefreshAfter {
+			source.refreshing = true
+			go source.refreshAverages()
+		}
+		source.mu.Unlock()
+		if age > averagesMaxStale {
+			return nil, errors.New("promedios vencidos; actualización en curso")
+		}
+		return averages, nil
+	}
+	if !source.refreshing {
+		source.refreshing = true
+		go source.refreshAverages()
+	}
+	source.mu.Unlock()
+	return nil, errors.New("promedios aún no disponibles")
+}
+
+func (source *qvapaySource) averagesAge() time.Duration {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if source.averagesAt.IsZero() {
+		return 0
+	}
+	return time.Since(source.averagesAt)
 }
 
 func (source *qvapaySource) fetchFreshAverages(ctx context.Context) (map[string]qvapay.Average, error) {
@@ -435,6 +466,7 @@ func run(logger *slog.Logger) error {
 		runtime:     &runtimeconfig.Repository{Pool: pool},
 		ready:       make(chan struct{}),
 		streamQueue: make(chan *pollResult, 4096),
+		pollWake:    make(chan struct{}, 1),
 	}
 	service.spool, err = openDurableSpool(cfg.SpoolDir)
 	if err != nil {
@@ -596,6 +628,8 @@ type service struct {
 	streamDurationCount       atomic.Uint64
 	streamDurationSumNS       atomic.Uint64
 	streamSubscriptionExpired atomic.Uint64
+	streamAveragesStale       atomic.Uint64
+	streamReconnectPolls      atomic.Uint64
 	streamLastAt              atomic.Int64
 	streamLastLagMS           atomic.Int64
 	streamLastDecision        atomic.Int64
@@ -609,6 +643,7 @@ type service struct {
 	fastErrors                atomic.Uint64
 	fastSentMu                sync.Mutex
 	fastSent                  map[string]time.Time
+	pollWake                  chan struct{}
 }
 
 func (service *service) startStream(ctx context.Context, logger *slog.Logger) {
@@ -640,6 +675,11 @@ func (service *service) startStream(ctx context.Context, logger *slog.Logger) {
 		if _, err := service.source.Averages(seedCtx); err != nil {
 			logger.Warn("promedios QvaPay iniciales no disponibles", "error", err)
 		}
+		if source, ok := service.source.(*qvapaySource); ok {
+			// Precarga la identidad para que el primer evento SSE no espere a
+			// QvaPay solo para descartar ofertas propias.
+			source.ownIdentity(seedCtx)
+		}
 	}()
 	go func() {
 		err := stream.Run(ctx, qvapay.StreamCredentials{AppID: appID, AppSecret: appSecret}, service.handleStreamEvent, service.handleStreamState)
@@ -650,9 +690,18 @@ func (service *service) startStream(ctx context.Context, logger *slog.Logger) {
 }
 
 func (service *service) handleStreamState(state qvapay.StreamState) {
-	service.streamConnected.Store(state.Connected)
+	wasConnected := service.streamConnected.Swap(state.Connected)
 	if state.Connected {
 		service.streamConsecutive.Store(0)
+		if !wasConnected {
+			// Cierra el hueco del EOF/reconexión: las ofertas creadas mientras
+			// el stream estaba caído se ven en un poll inmediato.
+			select {
+			case service.pollWake <- struct{}{}:
+				service.streamReconnectPolls.Add(1)
+			default:
+			}
+		}
 	}
 	if state.Phase != "backoff" {
 		return
@@ -839,11 +888,14 @@ func (service *service) handleOffer(eventName string, offer qvapay.Offer, sentAt
 			return
 		}
 	}
-	averages, err := service.source.Averages(ctx)
+	averages, err := service.source.AveragesCached()
 	if err != nil {
 		service.recordStreamError()
 		service.logger.Warn("promedios SSE no disponibles", "error", err)
 		return
+	}
+	if source, ok := service.source.(*qvapaySource); ok && source.averagesAge() > 5*time.Minute {
+		service.streamAveragesStale.Add(1)
 	}
 	config := service.currentConfig()
 	market, ok := config.Markets[offer.Coin]
@@ -909,34 +961,39 @@ func (service *service) loop(ctx context.Context) {
 	ticker := time.NewTicker(pollTickInterval)
 	defer ticker.Stop()
 	var inFlight atomic.Bool
+	poll := func(force bool) {
+		if service.paused.Load() {
+			return
+		}
+		intervalMS := service.pollInterval.Load()
+		if intervalMS <= 0 {
+			return
+		}
+		now := time.Now().UnixMilli()
+		if !force && now-service.lastPollAttemptMS.Load() < intervalMS {
+			return
+		}
+		// Un poll lento no acumula ejecuciones: los ticks que caen
+		// mientras hay uno en curso se descartan.
+		if !inFlight.CompareAndSwap(false, true) {
+			return
+		}
+		service.lastPollAttemptMS.Store(now)
+		go func() {
+			defer inFlight.Store(false)
+			pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
+			defer cancel()
+			service.poll(pollCtx)
+		}()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if service.paused.Load() {
-				continue
-			}
-			intervalMS := service.pollInterval.Load()
-			if intervalMS <= 0 {
-				continue
-			}
-			now := time.Now().UnixMilli()
-			if now-service.lastPollAttemptMS.Load() < intervalMS {
-				continue
-			}
-			// Un poll lento no acumula ejecuciones: los ticks que caen
-			// mientras hay uno en curso se descartan.
-			if !inFlight.CompareAndSwap(false, true) {
-				continue
-			}
-			service.lastPollAttemptMS.Store(now)
-			go func() {
-				defer inFlight.Store(false)
-				pollCtx, cancel := context.WithTimeout(ctx, pollTimeout)
-				defer cancel()
-				service.poll(pollCtx)
-			}()
+			poll(false)
+		case <-service.pollWake:
+			poll(true)
 		}
 	}
 }
@@ -1472,6 +1529,8 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP hunter_stream_raw_events_total Eventos SSE recibidos (incluye init).\n# TYPE hunter_stream_raw_events_total counter\nhunter_stream_raw_events_total %d\n", service.streamRaw.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_events_total Eventos SSE oportunidad recibidos.\n# TYPE hunter_stream_events_total counter\nhunter_stream_events_total %d\n", service.streamEvents.Load())
 	fmt.Fprintf(w, "# HELP hunter_stream_ignored_events_total Eventos SSE de salida o seguimiento descartados.\n# TYPE hunter_stream_ignored_events_total counter\nhunter_stream_ignored_events_total %d\n", service.streamIgnored.Load())
+	fmt.Fprintf(w, "# HELP hunter_stream_averages_stale_total Eventos SSE evaluados con promedios de más de 5 min.\n# TYPE hunter_stream_averages_stale_total counter\nhunter_stream_averages_stale_total %d\n", service.streamAveragesStale.Load())
+	fmt.Fprintf(w, "# HELP hunter_stream_reconnect_polls_total Polls inmediatos lanzados al reconectar SSE.\n# TYPE hunter_stream_reconnect_polls_total counter\nhunter_stream_reconnect_polls_total %d\n", service.streamReconnectPolls.Load())
 	fmt.Fprintf(w, "# HELP hunter_excluded_offers Ofertas excluidas por cancelación manual.\n# TYPE hunter_excluded_offers gauge\nhunter_excluded_offers %d\n", service.excludedCount())
 	fmt.Fprintf(w, "# HELP hunter_stream_queue_depth Eventos SSE pendientes de persistir.\n# TYPE hunter_stream_queue_depth gauge\nhunter_stream_queue_depth %d\n", len(service.streamQueue))
 	fmt.Fprintf(w, "# HELP hunter_batches_total Lotes de persistencia confirmados.\n# TYPE hunter_batches_total counter\nhunter_batches_total %d\n", service.persistBatches.Load())
