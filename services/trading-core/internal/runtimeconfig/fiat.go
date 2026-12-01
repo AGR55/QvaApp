@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -133,6 +134,16 @@ func (repository *Repository) applyFiatMovement(
 		} else {
 			return result, ErrFiatInsufficient
 		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE shadow.fiat_ledger
+		SET balance_before = $2, balance_after = $3
+		WHERE operation_uuid = $1`,
+		movement.Key,
+		strconv.FormatFloat(before, 'f', 8, 64),
+		strconv.FormatFloat(after, 'f', 8, 64),
+	); err != nil {
+		return FiatMovementResult{}, err
 	}
 	encoded, err := json.Marshal(config)
 	if err != nil {

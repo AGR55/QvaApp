@@ -87,6 +87,12 @@ applied=$(curl -sS http://127.0.0.1:8090/metrics | awk '/^trading_core_autotrade
 echo "       aplicaciones reales desde el arranque: ${applied:-?}"
 fiat_rows=$("${PSQL[@]}" "select count(*) from shadow.fiat_ledger;" | tr -d '[:space:]')
 echo "       movimientos fiat registrados: ${fiat_rows:-?}"
+fiat_mismatch=$("${PSQL[@]}" "select count(*) from shadow.fiat_ledger where balance_before is not null and abs(balance_after - (balance_before + case direction when 'credit' then amount else -amount end)) > 0.00000001;" | tr -d '[:space:]')
+if [[ "$fiat_mismatch" == "0" ]]; then
+  pass "libro fiat cuadrado"
+else
+  fail "movimientos fiat descuadrados: $fiat_mismatch"
+fi
 negative_fiat=$("${PSQL[@]}" "select string_agg(m->>'code', ',' order by m->>'code') from shadow.runtime_config, jsonb_array_elements(config_json->'markets') m where (m->>'fiatBalance')::numeric < -0.01;" | tr -d '[:space:]')
 if [[ -z "$negative_fiat" ]]; then
   pass "sin fiat propio negativo"

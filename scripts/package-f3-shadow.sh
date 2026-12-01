@@ -52,6 +52,7 @@ required_paths=(
   services/db/migrations/0017_runtime_config.sql
   services/db/migrations/0018_service_delivery.sql
   services/db/migrations/0019_core_operations_offer.sql
+  services/db/migrations/0020_fiat_ledger_balance.sql
   services/db/audit-invariants.sqlite.sql
   parity/fixtures/replay/2026-11-12
   deploy/f3-hunter-alerts.yml
@@ -173,6 +174,8 @@ for required_member in \
   services/db/migrations/0016_qvapay_transactions.sql \
   services/db/migrations/0017_runtime_config.sql \
   services/db/migrations/0018_service_delivery.sql \
+  services/db/migrations/0019_core_operations_offer.sql \
+  services/db/migrations/0020_fiat_ledger_balance.sql \
   services/db/audit-invariants.sqlite.sql \
   parity/fixtures/replay/2026-11-12/events.ndjson \
   parity/fixtures/replay/2026-11-12/scenarios.json \

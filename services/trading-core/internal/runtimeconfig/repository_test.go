@@ -50,14 +50,16 @@ func repositorySetup(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 
-	migration, err := os.ReadFile(filepath.Join(
-		"..", "..", "..", "db", "migrations", "0017_runtime_config.sql",
-	))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(migration)); err != nil {
-		t.Fatalf("no se pudo aplicar la migración: %v", err)
+	for _, name := range []string{"0017_runtime_config.sql", "0020_fiat_ledger_balance.sql"} {
+		migration, err := os.ReadFile(filepath.Join(
+			"..", "..", "..", "db", "migrations", name,
+		))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(migration)); err != nil {
+			t.Fatalf("no se pudo aplicar %s: %v", name, err)
+		}
 	}
 
 	// La tabla de configuración es un singleton: para que Seed y Save sean
@@ -607,5 +609,35 @@ func TestRepositoryLoadRoundsFiatNoise(t *testing.T) {
 	}
 	if loaded.Markets[0].FiatBalance != 11.41 {
 		t.Fatalf("fiat leído = %v", loaded.Markets[0].FiatBalance)
+	}
+}
+
+func TestRepositoryRecordsFiatBalanceBeforeAfter(t *testing.T) {
+	pool := repositorySetup(t)
+	repository := &runtimeconfig.Repository{Pool: pool}
+	ctx := context.Background()
+	now := time.UnixMilli(1_700_000_000_000)
+	if err := repository.Seed(ctx, validConfig(), now); err != nil {
+		t.Fatal(err)
+	}
+	const key = "balance-test-movement"
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.fiat_ledger WHERE operation_uuid = $1`, key)
+	})
+	if _, err := repository.ApplyFiatMovementResult(ctx, runtimeconfig.FiatMovement{
+		Key: key, Coin: "BTC_USD", Direction: "credit", Amount: 50,
+		Source: "prueba", At: now.UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var before, after string
+	if err := pool.QueryRow(ctx, `
+		SELECT balance_before::text, balance_after::text
+		FROM shadow.fiat_ledger WHERE operation_uuid = $1`, key,
+	).Scan(&before, &after); err != nil {
+		t.Fatal(err)
+	}
+	if before != "100.00000000" || after != "150.00000000" {
+		t.Fatalf("before=%s after=%s", before, after)
 	}
 }
