@@ -591,3 +591,21 @@ func TestSaveWithOptionsPreservesFiatAndRejectsStaleVersion(t *testing.T) {
 		t.Fatalf("la versión vieja alteró el fiat: version=%d fiat=%v", loadedVersion, loaded.Markets[0].FiatBalance)
 	}
 }
+
+func TestRepositoryLoadRoundsFiatNoise(t *testing.T) {
+	pool := repositorySetup(t)
+	repository := &runtimeconfig.Repository{Pool: pool}
+	ctx := context.Background()
+	config := validConfig()
+	config.Markets[0].FiatBalance = 11.409999999999968
+	if err := repository.Seed(ctx, config, time.UnixMilli(1_700_000_000_000)); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := repository.Load(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Markets[0].FiatBalance != 11.41 {
+		t.Fatalf("fiat leído = %v", loaded.Markets[0].FiatBalance)
+	}
+}

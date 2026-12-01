@@ -6,6 +6,7 @@ package runtimeconfig
 import (
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -239,6 +240,24 @@ func validateMarkets(markets []Market) error {
 	return nil
 }
 
+// roundFiat elimina el ruido de punto flotante. Los saldos se guardan y
+// publican con 8 decimales, que es la precisión del resto del sistema.
+func roundFiat(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+	return math.Round(value*1e8) / 1e8
+}
+
+func normalizeFiat(config *Config) {
+	if config == nil {
+		return
+	}
+	for index := range config.Markets {
+		config.Markets[index].FiatBalance = roundFiat(config.Markets[index].FiatBalance)
+	}
+}
+
 // Normalize devuelve una copia ordenada y sin espacios sobrantes. No rellena
 // ReviewedAt: eso lo decide el caller que revisa los límites de riesgo.
 func Normalize(config Config, now time.Time) Config {
@@ -249,6 +268,7 @@ func Normalize(config Config, now time.Time) Config {
 	markets := make([]Market, len(config.Markets))
 	copy(markets, config.Markets)
 	for index := range markets {
+		markets[index].FiatBalance = roundFiat(markets[index].FiatBalance)
 		markets[index].Label = strings.TrimSpace(markets[index].Label)
 		markets[index].Currency = strings.TrimSpace(markets[index].Currency)
 		if markets[index].PaymentDetails == nil {

@@ -67,3 +67,18 @@ func TestOperationFiatMovement(t *testing.T) {
 		}
 	}
 }
+
+func TestRoundFiatRemovesFloatingNoise(t *testing.T) {
+	cases := []float64{11.409999999999968, 0.5300000000115688, 2.5671819799999227}
+	want := []float64{11.41, 0.53, 2.56718198}
+	for index, value := range cases {
+		if got := roundFiat(value); got != want[index] {
+			t.Fatalf("roundFiat(%v) = %v, quiero %v", value, got, want[index])
+		}
+	}
+	config := Config{Markets: []Market{{Code: "CLASICA", FiatBalance: 11.409999999999968}}}
+	normalizeFiat(&config)
+	if config.Markets[0].FiatBalance != 11.41 {
+		t.Fatalf("normalizeFiat = %v", config.Markets[0].FiatBalance)
+	}
+}

@@ -55,6 +55,7 @@ func (repository *Repository) Load(ctx context.Context) (Config, int64, error) {
 			"runtimeconfig: no se pudo leer la configuración guardada: %w", err,
 		)
 	}
+	normalizeFiat(&config)
 	return config, version, nil
 }
 
@@ -199,7 +200,7 @@ func preserveFiat(incoming *Config, current Config) {
 	}
 	for index := range incoming.Markets {
 		if balance, ok := balances[incoming.Markets[index].Code]; ok {
-			incoming.Markets[index].FiatBalance = balance
+			incoming.Markets[index].FiatBalance = roundFiat(balance)
 		}
 	}
 }

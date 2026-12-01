@@ -185,12 +185,12 @@ func adjustFiatBalance(
 		if market.Code != coin {
 			continue
 		}
-		before = market.FiatBalance
+		before = roundFiat(market.FiatBalance)
 		switch direction {
 		case "debit":
-			after = before - amount
+			after = roundFiat(before - amount)
 		case "credit":
-			after = before + amount
+			after = roundFiat(before + amount)
 		default:
 			return 0, 0, "", fmt.Errorf("dirección fiat inválida: %q", direction)
 		}
