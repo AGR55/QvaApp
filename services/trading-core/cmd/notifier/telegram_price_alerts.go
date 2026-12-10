@@ -497,7 +497,7 @@ func huntRateLabel(side string) string {
 }
 
 func medianSideLabel(side string) string {
-	if side == "buy" {
+	if side == "sell" {
 		return "venta"
 	}
 	return "compra"
@@ -1115,7 +1115,7 @@ func (runtime *telegramRuntime) alertsText(
 	fmt.Fprintf(&builder, "Umbral: %.1f %%\n", settings.Percent)
 	fmt.Fprintf(&builder, "Revisión: cada %s\n", durationSecondsText(settings.Interval))
 	fmt.Fprintf(&builder, "Silencio tras aviso: %s\n", durationMinutesText(settings.Cooldown))
-	builder.WriteString("\nSe avisa cuando la cacería o una oferta propia se aleja de la mediana del lado contrario. Cada aviso permite ajustar a la mediana o escribir la tasa.")
+	builder.WriteString("\nSe avisa cuando la cacería o una oferta propia se aleja de su propia mediana. Cada aviso permite ajustar a la mediana o escribir la tasa.")
 	if notice != "" {
 		builder.WriteString("\n\n")
 		builder.WriteString(notice)

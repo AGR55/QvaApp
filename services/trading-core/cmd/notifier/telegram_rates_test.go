@@ -173,7 +173,7 @@ func TestRateCancelRestauraElPanelSinCambiarConfiguracion(t *testing.T) {
 func TestHuntingPanelMuestraMedianaYConteoPorLado(t *testing.T) {
 	runtime, _, _ := newRateTestRuntime(t)
 	text, _ := runtime.huntingPanel(context.Background())
-	for _, fragment := range []string{"mediana venta 1.12", "3 ofertas", "mediana compra 1.06", "2 ofertas"} {
+	for _, fragment := range []string{"mediana compra 1.06", "2 ofertas", "mediana venta 1.12", "3 ofertas"} {
 		if !strings.Contains(text, fragment) {
 			t.Fatalf("panel sin %q:\n%s", fragment, text)
 		}

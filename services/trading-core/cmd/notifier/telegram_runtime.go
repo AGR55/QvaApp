@@ -639,9 +639,7 @@ func (runtime *telegramRuntime) huntingPanelWith(ctx context.Context, notice str
 		code := asString(market["code"])
 		average := asMap(averages[code])
 		buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, code)
-		// El precio de cacería se compara contra el lado contrario: para
-		// comprar QUSD se toman ofertas de venta y para vender QUSD se toman
-		// ofertas de compra.
+		// Cada precio se compara con la mediana de su propio lado.
 		buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
 		sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
 		icon := "⚪"
@@ -650,9 +648,9 @@ func (runtime *telegramRuntime) huntingPanelWith(ctx context.Context, notice str
 		}
 		fmt.Fprintf(&builder, "%s %s\n", icon, asString(market["label"]))
 		fmt.Fprintf(&builder, "   🔵 %s · ≤ %s\n", effectiveStatus(market, "huntBuyEnabled", buyRunning), rateText(asFloat(market["buyMaxRate"])))
-		fmt.Fprintf(&builder, "      mediana venta %s · %s\n", medianLabel(buyMedian), buyCountLabel)
+		fmt.Fprintf(&builder, "      mediana compra %s · %s\n", medianLabel(buyMedian), buyCountLabel)
 		fmt.Fprintf(&builder, "   🟢 %s · ≥ %s\n", effectiveStatus(market, "huntSellEnabled", sellRunning), rateText(asFloat(market["sellMinRate"])))
-		fmt.Fprintf(&builder, "      mediana compra %s · %s\n\n", medianLabel(sellMedian), sellCountLabel)
+		fmt.Fprintf(&builder, "      mediana venta %s · %s\n\n", medianLabel(sellMedian), sellCountLabel)
 	}
 	builder.WriteString("Mediana de referencia y número de ofertas abiertas por lado. Toca un mercado para ajustar precios o pausar sus cacerías.")
 	if notice != "" {
@@ -715,10 +713,10 @@ func (runtime *telegramRuntime) marketPanelWith(ctx context.Context, code, notic
 	buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, marketCode)
 	buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
 	sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
-	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana venta %s · %s\n",
+	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana compra %s · %s\n",
 		effectiveStatus(market, "huntBuyEnabled", buyRunning),
 		rateText(asFloat(market["buyMaxRate"])), currency, medianLabel(buyMedian), buyCountLabel)
-	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana compra %s · %s\n\n",
+	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana venta %s · %s\n\n",
 		effectiveStatus(market, "huntSellEnabled", sellRunning),
 		rateText(asFloat(market["sellMinRate"])), currency, medianLabel(sellMedian), sellCountLabel)
 	fmt.Fprintf(&builder, "Fiat: %s %s · Mín %s · Máx %s QUSD · Fee %s%%\n",
@@ -1183,17 +1181,16 @@ func offerSideStats(
 	return median, label
 }
 
-// marketReferenceMedian devuelve la mediana que sirve de referencia al lado
-// indicado. Para comprar QUSD se miran las ofertas de venta y para vender QUSD
-// las de compra, igual que el panel web. Si no hay ofertas live se usa la
-// mediana histórica de QvaPay con su conteo de operaciones.
+// marketReferenceMedian devuelve la mediana del mismo lado: la compra se
+// compara con las ofertas de compra y la venta con las de venta. Si no hay
+// ofertas live se usa la mediana histórica de QvaPay con su conteo.
 func marketReferenceMedian(
 	average map[string]any,
 	side string,
 	buyCount, sellCount int,
 	liveBuy, liveSell float64,
 ) (float64, string) {
-	if side == "buy" {
+	if side == "sell" {
 		return offerSideStats(average, "sell", sellCount, liveSell)
 	}
 	return offerSideStats(average, "buy", buyCount, liveBuy)

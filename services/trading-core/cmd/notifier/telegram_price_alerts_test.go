@@ -66,7 +66,7 @@ func newPriceAlertTestRuntime(t *testing.T) *priceAlertTestEnv {
 					},
 					map[string]any{
 						"uuid": "offer-sell", "type": "sell", "coin": "CLASICA",
-						"amount": 100.0, "receive": 108.0, "rate": 1.08, "status": "open",
+						"amount": 100.0, "receive": 120.0, "rate": 1.20, "status": "open",
 						"availableAmount": 40.0, "reservedAmount": 0.0,
 						"offerKind": "flexible", "orderMin": 5.0, "orderMax": 20.0,
 					},
@@ -147,10 +147,10 @@ func TestPriceAlertCheckSendsHuntingAndOwnOfferAlerts(t *testing.T) {
 	}
 }
 
-func TestPriceAlertAutoCorrectsHuntingToOppositeMedian(t *testing.T) {
+func TestPriceAlertAutoCorrectsHuntingToSameSideMedian(t *testing.T) {
 	env := newPriceAlertTestRuntime(t)
 	reply, _ := env.runtime.autoCorrectHunting(context.Background(), "CLASICA", "buy")
-	if !strings.Contains(reply, "ajustado a la mediana 1.1") {
+	if !strings.Contains(reply, "ajustado a la mediana 1 ") {
 		t.Fatalf("respuesta inesperada: %q", reply)
 	}
 	env.mu.Lock()
@@ -159,7 +159,7 @@ func TestPriceAlertAutoCorrectsHuntingToOppositeMedian(t *testing.T) {
 		t.Fatalf("actualizaciones = %d", len(env.hunting))
 	}
 	market := asMap(env.hunting[0]["market"])
-	if asFloat(market["buyMaxRate"]) != 1.10 {
+	if asFloat(market["buyMaxRate"]) != 1.00 {
 		t.Fatalf("buyMaxRate = %v", market["buyMaxRate"])
 	}
 }
@@ -179,7 +179,7 @@ func TestPriceAlertAutoCorrectsFixedOffer(t *testing.T) {
 	if edit.Path != "/api/offers/offer-buy" {
 		t.Fatalf("path = %s", edit.Path)
 	}
-	if asFloat(edit.Body["amount"]) != 50 || asFloat(edit.Body["receive"]) != 55 {
+	if asFloat(edit.Body["amount"]) != 50 || asFloat(edit.Body["receive"]) != 50 {
 		t.Fatalf("body = %#v", edit.Body)
 	}
 	if _, ok := edit.Body["available_amount"]; ok {
@@ -199,7 +199,7 @@ func TestPriceAlertAutoCorrectsFlexibleOfferUsesAvailableAmount(t *testing.T) {
 		t.Fatalf("ediciones = %d", len(env.offerEdits))
 	}
 	body := env.offerEdits[0].Body
-	if asFloat(body["available_amount"]) != 40 || asFloat(body["receive"]) != 40 {
+	if asFloat(body["available_amount"]) != 40 || asFloat(body["receive"]) != 44 {
 		t.Fatalf("body = %#v", body)
 	}
 	if _, ok := body["amount"]; ok {
