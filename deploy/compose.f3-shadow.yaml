@@ -264,6 +264,8 @@ services:
       - /migrations/0019_core_operations_offer.sql
       - -f
       - /migrations/0020_fiat_ledger_balance.sql
+      - -f
+      - /migrations/0021_core_decisions_audit_index.sql
     networks:
       - shadow
     read_only: true
