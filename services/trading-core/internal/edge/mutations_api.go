@@ -1035,14 +1035,23 @@ func (api *MutationsAPI) updateOffer(
 		return
 	}
 	var body struct {
-		Amount *float64 `json:"amount"`
-		Rate   *float64 `json:"rate"`
+		Amount          *float64 `json:"amount"`
+		Rate            *float64 `json:"rate"`
+		AvailableAmount *float64 `json:"available_amount"`
+		Receive         *float64 `json:"receive"`
 	}
 	if !mutationDecodeBody(w, raw, &body, false) {
 		return
 	}
-	if body.Amount == nil && body.Rate == nil {
+	if body.Amount == nil && body.Rate == nil &&
+		body.AvailableAmount == nil && body.Receive == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Sin cambios."})
+		return
+	}
+	if body.Amount != nil && body.AvailableAmount != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{
+			"error": "Usa amount o available_amount, no ambos.",
+		})
 		return
 	}
 	if body.Amount != nil && mutationValueInvalid(*body.Amount, true) {
@@ -1051,6 +1060,16 @@ func (api *MutationsAPI) updateOffer(
 	}
 	if body.Rate != nil && mutationValueInvalid(*body.Rate, true) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Tasa inválida."})
+		return
+	}
+	// En una oferta por rango, available_amount=0 retira el resto sin cancelar
+	// las órdenes en curso; por eso cero es válido aquí.
+	if body.AvailableAmount != nil && mutationValueInvalid(*body.AvailableAmount, false) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Disponible inválido."})
+		return
+	}
+	if body.Receive != nil && mutationValueInvalid(*body.Receive, true) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Total fiat inválido."})
 		return
 	}
 	if api.Live != nil {

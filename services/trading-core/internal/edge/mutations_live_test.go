@@ -73,6 +73,27 @@ func TestMutationsAPILiveOfferAndOperation(t *testing.T) {
 		t.Fatalf("update: %d %+v", update.Code, live.edits)
 	}
 
+	rangeUpdate := mutationsTestDo(api, mutationsTestCall{
+		method: http.MethodPut, target: "/api/offers/offer-range",
+		body:   `{"available_amount":8,"receive":9.2}`,
+		cookie: cookie, csrf: csrf, origin: "https://panel.example",
+	})
+	if rangeUpdate.Code != http.StatusNoContent || len(live.edits) != 2 {
+		t.Fatalf("range update: %d %s %+v", rangeUpdate.Code, rangeUpdate.Body.String(), live.edits)
+	}
+	if live.edits[1]["available_amount"] != float64(8) || live.edits[1]["receive"] != 9.2 {
+		t.Fatalf("payload de rango = %+v", live.edits[1])
+	}
+
+	ambiguous := mutationsTestDo(api, mutationsTestCall{
+		method: http.MethodPut, target: "/api/offers/offer-range",
+		body:   `{"amount":8,"available_amount":8}`,
+		cookie: cookie, csrf: csrf, origin: "https://panel.example",
+	})
+	if ambiguous.Code != http.StatusBadRequest || len(live.edits) != 2 {
+		t.Fatalf("payload ambiguo: %d %s %+v", ambiguous.Code, ambiguous.Body.String(), live.edits)
+	}
+
 	cancel := mutationsTestDo(api, mutationsTestCall{
 		method: http.MethodDelete, target: "/api/offers/offer-1", body: `{}`,
 		cookie: cookie, csrf: csrf, origin: "https://panel.example",
