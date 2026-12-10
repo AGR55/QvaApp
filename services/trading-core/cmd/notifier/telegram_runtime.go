@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AGR55/QvaApp/services/trading-core/internal/domain/telegrammenu"
@@ -37,6 +38,18 @@ type telegramRuntime struct {
 	rateMu         sync.Mutex
 	rates          *telegrammenu.Sessions
 	rateMessageIDs map[string]int64
+
+	// Avisos de desvío de precio. El estado es en memoria; la configuración
+	// (umbral, silencio e intervalo) se persiste en shadow.runtime_settings.
+	alertDefaults     priceAlertSettings
+	priceAlertsSent   atomic.Uint64
+	priceAlertChecks  atomic.Uint64
+	priceAlertRunMu   sync.Mutex
+	priceAlertMu      sync.Mutex
+	priceAlertState   map[string]priceAlertState
+	priceAlertSession map[string]priceAlertSession
+	priceAlertReady   bool
+	priceAlertConfig  priceAlertSettings
 }
 
 func (runtime *telegramRuntime) Run(ctx context.Context) {
@@ -181,6 +194,9 @@ func (runtime *telegramRuntime) handle(ctx context.Context, update notifier.Upda
 	}
 	trimmed := strings.TrimSpace(text)
 	if trimmed != "" {
+		if handled, reply := runtime.handlePriceAlertText(ctx, chat, trimmed); handled {
+			return reply, true
+		}
 		if handled, reply := runtime.handleRateText(ctx, chat, trimmed); handled {
 			return reply, true
 		}
@@ -188,6 +204,7 @@ func (runtime *telegramRuntime) handle(ctx context.Context, update notifier.Upda
 	if strings.HasPrefix(trimmed, "/") {
 		runtime.clearPendingMinimal()
 		runtime.cancelRateSession(chat)
+		runtime.cancelPriceAlertSession(chat)
 	} else if text != "" {
 		if reply, keyboard, handled := runtime.consumePendingMinimal(ctx, text); handled {
 			if err := runtime.deliverMenu(ctx, chat, 0, reply, keyboard); err != nil {
@@ -309,6 +326,8 @@ func (runtime *telegramRuntime) dispatch(ctx context.Context, command notifier.C
 		return runtime.cooperativePanel(ctx)
 	case "historial":
 		return runtime.historyText(ctx)
+	case "alerts", "avisos":
+		return runtime.alertsCommand(ctx, args)
 	default:
 		return "❓ Comando no reconocido.\n\n" + helpText(), mainMenu()
 	}
@@ -338,6 +357,10 @@ Cacerías:
 /hunting · /market MERCADO
 🎯 Cacerías → mercado → ✏️ precio (compra/venta)
 /huntbuy on|off · /huntsell on|off
+
+Avisos de precio:
+/alerts · /alerts on|off · /alerts 3
+/alerts cooldown 30 · /alerts interval 180
 
 Control:
 /pause · /resume
@@ -434,28 +457,63 @@ func (runtime *telegramRuntime) marketsText(ctx context.Context) (string, notifi
 }
 
 func (runtime *telegramRuntime) offersText(ctx context.Context) (string, notifier.InlineKeyboard) {
+	return runtime.offersTextWith(ctx, "")
+}
+
+func (runtime *telegramRuntime) offersTextWith(ctx context.Context, notice string) (string, notifier.InlineKeyboard) {
 	dashboard, err := runtime.edge.dashboard(ctx)
 	if err != nil {
 		return "❌ " + err.Error(), mainMenu()
 	}
+	config, _ := runtime.edge.config(ctx)
 	offers := asList(dashboard["ownOffers"])
 	if len(offers) == 0 {
 		return "💼 No hay ofertas propias abiertas.", mainMenu()
 	}
 	var builder strings.Builder
 	builder.WriteString("💼 Ofertas propias\n\n")
+	keyboard := notifier.InlineKeyboard{}
 	for index, item := range offers {
 		if index >= 8 {
 			break
 		}
 		offer := asMap(item)
-		fmt.Fprintf(&builder, "%d. %s · %s\n   %s %s QUSD · tasa %s\n   %s\n",
-			index+1, asString(offer["uuid"]), asString(offer["coin"]),
-			asString(offer["type"]), money(asFloat(offer["amount"])), money(asFloat(offer["rate"])),
-			asString(offer["status"]))
+		uuid := asString(offer["uuid"])
+		coin := asString(offer["coin"])
+		market := findMarket(config, coin)
+		label, currency := coin, ""
+		if market != nil {
+			label, currency = asString(market["label"]), asString(market["currency"])
+		}
+		kind := asString(offer["offerKind"])
+		if kind == "" {
+			kind = "fixed"
+		}
+		fmt.Fprintf(&builder, "%d. %s · %s · %s\n", index+1, label, sideLabel(asString(offer["type"])), offerKindLabel(kind))
+		if kind == "flexible" {
+			fmt.Fprintf(&builder, "   disponible %s QUSD · rango %s–%s\n",
+				money(asFloat(offer["availableAmount"])), money(asFloat(offer["orderMin"])),
+				money(asFloat(offer["orderMax"])))
+		} else {
+			fmt.Fprintf(&builder, "   importe %s QUSD · reservado %s\n",
+				money(asFloat(offer["amount"])), money(asFloat(offer["reservedAmount"])))
+		}
+		fmt.Fprintf(&builder, "   tasa %s %s/QUSD · %s\n",
+			rateText(asFloat(offer["rate"])), currency, asString(offer["status"]))
+		if uuid != "" {
+			keyboard = append(keyboard, []notifier.InlineButton{
+				{Text: fmt.Sprintf("✏️ %d · Tasa", index+1), CallbackData: "price:ask:offer:" + uuid},
+				{Text: fmt.Sprintf("🎯 %d · Mediana", index+1), CallbackData: "price:auto:offer:" + uuid},
+			})
+		}
 	}
-	builder.WriteString("\nUsa /editoffer UUID IMPORTE RECIBE o /canceloffer UUID.")
-	return builder.String(), mainMenu()
+	builder.WriteString("\nToca una oferta para ajustar su tasa o usa /editoffer UUID IMPORTE RECIBE.")
+	if notice != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(notice)
+	}
+	keyboard = append(keyboard, []notifier.InlineButton{{Text: "‹ Volver al panel", CallbackData: "nav:main"}})
+	return builder.String(), keyboard
 }
 
 func (runtime *telegramRuntime) operationsText(ctx context.Context) (string, notifier.InlineKeyboard) {
@@ -581,19 +639,22 @@ func (runtime *telegramRuntime) huntingPanelWith(ctx context.Context, notice str
 		code := asString(market["code"])
 		average := asMap(averages[code])
 		buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, code)
-		buyMedian, buyCountLabel := offerSideStats(average, "buy", buyCount, liveBuy)
-		sellMedian, sellCountLabel := offerSideStats(average, "sell", sellCount, liveSell)
+		// El precio de cacería se compara contra el lado contrario: para
+		// comprar QUSD se toman ofertas de venta y para vender QUSD se toman
+		// ofertas de compra.
+		buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
+		sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
 		icon := "⚪"
 		if asBool(market["active"]) {
 			icon = "🟢"
 		}
 		fmt.Fprintf(&builder, "%s %s\n", icon, asString(market["label"]))
 		fmt.Fprintf(&builder, "   🔵 %s · ≤ %s\n", effectiveStatus(market, "huntBuyEnabled", buyRunning), rateText(asFloat(market["buyMaxRate"])))
-		fmt.Fprintf(&builder, "      mediana %s · %s\n", medianLabel(buyMedian), buyCountLabel)
+		fmt.Fprintf(&builder, "      mediana venta %s · %s\n", medianLabel(buyMedian), buyCountLabel)
 		fmt.Fprintf(&builder, "   🟢 %s · ≥ %s\n", effectiveStatus(market, "huntSellEnabled", sellRunning), rateText(asFloat(market["sellMinRate"])))
-		fmt.Fprintf(&builder, "      mediana %s · %s\n\n", medianLabel(sellMedian), sellCountLabel)
+		fmt.Fprintf(&builder, "      mediana compra %s · %s\n\n", medianLabel(sellMedian), sellCountLabel)
 	}
-	builder.WriteString("Mediana y número de ofertas abiertas por lado. Toca un mercado para ajustar precios o pausar sus cacerías.")
+	builder.WriteString("Mediana de referencia y número de ofertas abiertas por lado. Toca un mercado para ajustar precios o pausar sus cacerías.")
 	if notice != "" {
 		builder.WriteString("\n\n")
 		builder.WriteString(notice)
@@ -652,12 +713,12 @@ func (runtime *telegramRuntime) marketPanelWith(ctx context.Context, code, notic
 	fmt.Fprintf(&builder, "🎯 Cacería · %s\n", asString(market["label"]))
 	fmt.Fprintf(&builder, "Mercado: %s · %s\n\n", marketState, currency)
 	buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, marketCode)
-	buyMedian, buyCountLabel := offerSideStats(average, "buy", buyCount, liveBuy)
-	sellMedian, sellCountLabel := offerSideStats(average, "sell", sellCount, liveSell)
-	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana %s · %s\n",
+	buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
+	sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
+	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana venta %s · %s\n",
 		effectiveStatus(market, "huntBuyEnabled", buyRunning),
 		rateText(asFloat(market["buyMaxRate"])), currency, medianLabel(buyMedian), buyCountLabel)
-	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana %s · %s\n\n",
+	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana compra %s · %s\n\n",
 		effectiveStatus(market, "huntSellEnabled", sellRunning),
 		rateText(asFloat(market["sellMinRate"])), currency, medianLabel(sellMedian), sellCountLabel)
 	fmt.Fprintf(&builder, "Fiat: %s %s · Mín %s · Máx %s QUSD · Fee %s%%\n",
@@ -680,6 +741,10 @@ func (runtime *telegramRuntime) marketPanelWith(ctx context.Context, code, notic
 		{{Text: "✏️ Máximo de compra", CallbackData: "hunt:e:buy:" + marketCode}},
 		{{Text: "✏️ Mínimo de venta", CallbackData: "hunt:e:sell:" + marketCode}},
 		{
+			{Text: "🎯 Compra a mediana", CallbackData: "price:auto:hunt:" + marketCode + ":buy"},
+			{Text: "🎯 Venta a mediana", CallbackData: "price:auto:hunt:" + marketCode + ":sell"},
+		},
+		{
 			{Text: "‹ Volver a cacerías", CallbackData: "nav:hunting"},
 			{Text: "‹ Volver al panel", CallbackData: "nav:main"},
 		},
@@ -697,6 +762,9 @@ func (runtime *telegramRuntime) handleCallback(
 		!strings.HasPrefix(data, "hunt:e:") {
 		runtime.cancelRateSession(chat)
 	}
+	if !strings.HasPrefix(data, "price:") {
+		runtime.cancelPriceAlertSession(chat)
+	}
 	switch data {
 	case "nav:main":
 		return runtime.dashboardText(ctx)
@@ -710,6 +778,9 @@ func (runtime *telegramRuntime) handleCallback(
 		return runtime.operationsText(ctx)
 	case "nav:coop":
 		return runtime.cooperativePanel(ctx)
+	}
+	if strings.HasPrefix(data, "price:") {
+		return runtime.handlePriceAlertCallback(ctx, chat, data, messageID)
 	}
 	if strings.HasPrefix(data, "coop:") {
 		parts := strings.Split(data, ":")
@@ -1112,6 +1183,38 @@ func offerSideStats(
 	return median, label
 }
 
+// marketReferenceMedian devuelve la mediana que sirve de referencia al lado
+// indicado. Para comprar QUSD se miran las ofertas de venta y para vender QUSD
+// las de compra, igual que el panel web. Si no hay ofertas live se usa la
+// mediana histórica de QvaPay con su conteo de operaciones.
+func marketReferenceMedian(
+	average map[string]any,
+	side string,
+	buyCount, sellCount int,
+	liveBuy, liveSell float64,
+) (float64, string) {
+	if side == "buy" {
+		return offerSideStats(average, "sell", sellCount, liveSell)
+	}
+	return offerSideStats(average, "buy", buyCount, liveBuy)
+}
+
+func sideLabel(side string) string {
+	if side == "sell" {
+		return "Venta"
+	}
+	return "Compra"
+}
+
+func offerKindLabel(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "flexible":
+		return "por rango"
+	default:
+		return "fija"
+	}
+}
+
 func medianLabel(value float64) string {
 	if value <= 0 {
 		return "sin muestra"
@@ -1277,6 +1380,7 @@ func (runtime *telegramRuntime) setRate(ctx context.Context, args []string) (str
 	if err := runtime.edge.send(ctx, http.MethodPut, "/api/hunting", map[string]any{"market": market}); err != nil {
 		return "❌ " + err.Error(), nil
 	}
+	runtime.clearPriceAlert(huntAlertKey(code, side))
 	return fmt.Sprintf("✅ %s: %s actualizado a %s.", code, side, rateText(rate)), nil
 }
 

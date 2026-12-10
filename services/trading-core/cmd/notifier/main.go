@@ -31,44 +31,52 @@ const (
 )
 
 type config struct {
-	Port            string
-	DatabaseURL     string
-	BaseURL         string
-	Token           string
-	ChatID          string
-	AdminChatID     int64
-	InternalKey     string
-	TelegramSecret  string
-	WebhookURL      string
-	WebhookEnabled  bool
-	WebPushPublic   string
-	WebPushPrivate  string
-	WebPushSubject  string
-	PushSendEnabled bool
-	PollingEnabled  bool
-	EdgeURL         string
-	EdgePassword    string
-	EdgeOrigin      string
-	DryRun          bool
+	Port               string
+	DatabaseURL        string
+	BaseURL            string
+	Token              string
+	ChatID             string
+	AdminChatID        int64
+	InternalKey        string
+	TelegramSecret     string
+	WebhookURL         string
+	WebhookEnabled     bool
+	WebPushPublic      string
+	WebPushPrivate     string
+	WebPushSubject     string
+	PushSendEnabled    bool
+	PollingEnabled     bool
+	EdgeURL            string
+	EdgePassword       string
+	EdgeOrigin         string
+	DryRun             bool
+	PriceAlertEnabled  bool
+	PriceAlertPercent  float64
+	PriceAlertInterval time.Duration
+	PriceAlertCooldown time.Duration
 }
 
 func loadConfig() (config, error) {
 	cfg := config{
-		Port:           envOrDefault("PORT", defaultPort),
-		DatabaseURL:    strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		BaseURL:        envOrDefault("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
-		Token:          strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
-		ChatID:         strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
-		InternalKey:    strings.TrimSpace(os.Getenv("NOTIFIER_INTERNAL_TOKEN")),
-		TelegramSecret: strings.TrimSpace(os.Getenv("NOTIFIER_TELEGRAM_SECRET")),
-		WebhookURL:     strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
-		WebPushPublic:  strings.TrimSpace(os.Getenv("WEB_PUSH_PUBLIC_KEY")),
-		WebPushPrivate: strings.TrimSpace(os.Getenv("WEB_PUSH_PRIVATE_KEY")),
-		WebPushSubject: strings.TrimSpace(os.Getenv("WEB_PUSH_SUBJECT")),
-		EdgeURL:        envOrDefault("EDGE_URL", "http://edge:8093"),
-		EdgePassword:   strings.TrimSpace(os.Getenv("EDGE_ADMIN_PASSWORD")),
-		EdgeOrigin:     envOrDefault("EDGE_ORIGIN", "https://qvapply.honux.tech"),
-		DryRun:         true,
+		Port:               envOrDefault("PORT", defaultPort),
+		DatabaseURL:        strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		BaseURL:            envOrDefault("TELEGRAM_API_BASE_URL", "https://api.telegram.org"),
+		Token:              strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		ChatID:             strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		InternalKey:        strings.TrimSpace(os.Getenv("NOTIFIER_INTERNAL_TOKEN")),
+		TelegramSecret:     strings.TrimSpace(os.Getenv("NOTIFIER_TELEGRAM_SECRET")),
+		WebhookURL:         strings.TrimSpace(os.Getenv("TELEGRAM_WEBHOOK_URL")),
+		WebPushPublic:      strings.TrimSpace(os.Getenv("WEB_PUSH_PUBLIC_KEY")),
+		WebPushPrivate:     strings.TrimSpace(os.Getenv("WEB_PUSH_PRIVATE_KEY")),
+		WebPushSubject:     strings.TrimSpace(os.Getenv("WEB_PUSH_SUBJECT")),
+		EdgeURL:            envOrDefault("EDGE_URL", "http://edge:8093"),
+		EdgePassword:       strings.TrimSpace(os.Getenv("EDGE_ADMIN_PASSWORD")),
+		EdgeOrigin:         envOrDefault("EDGE_ORIGIN", "https://qvapply.honux.tech"),
+		DryRun:             true,
+		PriceAlertEnabled:  true,
+		PriceAlertPercent:  defaultPriceAlertPercent,
+		PriceAlertInterval: defaultPriceAlertInterval,
+		PriceAlertCooldown: defaultPriceAlertCooldown,
 	}
 	if raw := strings.TrimSpace(os.Getenv("TELEGRAM_POLLING_ENABLED")); raw != "" {
 		value, err := strconv.ParseBool(raw)
@@ -104,6 +112,34 @@ func loadConfig() (config, error) {
 			return config{}, fmt.Errorf("NOTIFIER_DRY_RUN inválido")
 		}
 		cfg.DryRun = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("PRICE_ALERT_ENABLED")); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return config{}, fmt.Errorf("PRICE_ALERT_ENABLED inválido")
+		}
+		cfg.PriceAlertEnabled = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("PRICE_ALERT_PERCENT")); raw != "" {
+		value, err := strconv.ParseFloat(strings.ReplaceAll(raw, ",", "."), 64)
+		if err != nil || value <= 0 || value > 100 {
+			return config{}, fmt.Errorf("PRICE_ALERT_PERCENT debe estar entre 0.1 y 100")
+		}
+		cfg.PriceAlertPercent = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("PRICE_ALERT_INTERVAL_SECONDS")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 30 || value > 3600 {
+			return config{}, fmt.Errorf("PRICE_ALERT_INTERVAL_SECONDS debe estar entre 30 y 3600")
+		}
+		cfg.PriceAlertInterval = time.Duration(value) * time.Second
+	}
+	if raw := strings.TrimSpace(os.Getenv("PRICE_ALERT_COOLDOWN_MINUTES")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 1 || value > 7*24*60 {
+			return config{}, fmt.Errorf("PRICE_ALERT_COOLDOWN_MINUTES debe estar entre 1 y 10080")
+		}
+		cfg.PriceAlertCooldown = time.Duration(value) * time.Minute
 	}
 	if cfg.WebhookEnabled && cfg.TelegramSecret == "" {
 		return config{}, errors.New("NOTIFIER_TELEGRAM_SECRET requerido con TELEGRAM_WEBHOOK_ENABLED")
@@ -207,8 +243,18 @@ func run(logger *slog.Logger) error {
 			client: client, edge: newEdgeClient(cfg.EdgeURL, cfg.EdgeOrigin, cfg.EdgePassword),
 			inbox:       &telegramInbox{pool: pool},
 			adminChatID: cfg.AdminChatID, logger: logger,
+			alertDefaults: priceAlertSettings{
+				Enabled:  cfg.PriceAlertEnabled,
+				Percent:  cfg.PriceAlertPercent,
+				Cooldown: cfg.PriceAlertCooldown,
+				Interval: cfg.PriceAlertInterval,
+			},
 		}
 		service.telegram = runtime
+		go runtime.RunPriceAlerts(ctx)
+		logger.Info("avisos de precio habilitados",
+			"enabled", cfg.PriceAlertEnabled, "percent", cfg.PriceAlertPercent,
+			"interval", cfg.PriceAlertInterval, "cooldown", cfg.PriceAlertCooldown)
 		if cfg.PollingEnabled {
 			go runtime.Run(ctx)
 			logger.Info("telegram long polling habilitado", "edge", cfg.EdgeURL)
@@ -460,6 +506,10 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP notifier_errors_total Errores de envío.\n# TYPE notifier_errors_total counter\nnotifier_errors_total %d\n", service.errors.Load())
 	fmt.Fprintf(w, "# HELP notifier_slow_sends_total Envíos que tardaron 2 s o más.\n# TYPE notifier_slow_sends_total counter\nnotifier_slow_sends_total %d\n", service.slowSends.Load())
 	fmt.Fprintf(w, "# HELP notifier_send_ms_total Tiempo acumulado de envío a Telegram (ms).\n# TYPE notifier_send_ms_total counter\nnotifier_send_ms_total %d\n", service.sendMS.Load())
+	if service.telegram != nil {
+		fmt.Fprintf(w, "# HELP notifier_price_alert_checks_total Revisiones de desvío de precio.\n# TYPE notifier_price_alert_checks_total counter\nnotifier_price_alert_checks_total %d\n", service.telegram.priceAlertChecks.Load())
+		fmt.Fprintf(w, "# HELP notifier_price_alerts_total Avisos de desvío de precio enviados.\n# TYPE notifier_price_alerts_total counter\nnotifier_price_alerts_total %d\n", service.telegram.priceAlertsSent.Load())
+	}
 }
 
 func healthcheck() int {

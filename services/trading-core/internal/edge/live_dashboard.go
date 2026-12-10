@@ -251,13 +251,26 @@ func liveOfferMap(offer qvapay.Offer, updatedAt int64) map[string]any {
 	if rate == 0 && amount > 0 {
 		rate = receive / amount
 	}
+	kind := strings.TrimSpace(offer.OfferKind)
+	if kind == "" {
+		kind = "fixed"
+	}
+	// updatedAt del snapshot es la hora de la lectura. Si QvaPay trae la
+	// edición real se conserva para que el panel pueda distinguir una oferta
+	// recién refrescada de otra que cambió en el mercado.
+	if parsed := parseQvaTime(offer.UpdatedAt); parsed > 0 {
+		updatedAt = parsed
+	}
 	return map[string]any{
 		"uuid": offer.UUID, "type": offer.Type, "coin": offer.Coin,
 		"amount": amount, "receive": receive,
 		"rate": rate, "status": offer.Status,
 		"availableAmount": decimalFloat(offer.AvailableAmount),
 		"reservedAmount":  decimalFloat(offer.ReservedAmount),
-		"offerKind":       "fixed", "updatedAt": updatedAt,
+		"offerKind":       kind,
+		"orderMin":        decimalFloat(offer.OrderMin),
+		"orderMax":        decimalFloat(offer.OrderMax),
+		"updatedAt":       updatedAt,
 	}
 }
 
