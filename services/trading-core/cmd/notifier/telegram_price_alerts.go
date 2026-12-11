@@ -358,7 +358,8 @@ func (runtime *telegramRuntime) priceAlertCandidates(
 			reference, countLabel := marketReferenceMedian(
 				average, side, buyCount, sellCount, liveBuy, liveSell)
 			deviation, valid := priceDeviation(current, reference)
-			if !valid || math.Abs(deviation) < threshold {
+			if !valid || math.Abs(deviation) < threshold ||
+				!priceDeviationAgainst(side, deviation) {
 				continue
 			}
 			candidates = append(candidates, priceAlertCandidate{
@@ -410,7 +411,8 @@ func (runtime *telegramRuntime) priceAlertCandidates(
 		reference, countLabel := marketReferenceMedian(
 			average, offerType, buyCount, sellCount, liveBuy, liveSell)
 		deviation, valid := priceDeviation(current, reference)
-		if !valid || math.Abs(deviation) < threshold {
+		if !valid || math.Abs(deviation) < threshold ||
+			!priceDeviationAgainst(offerType, deviation) {
 			continue
 		}
 		label := asString(market["label"])
@@ -456,6 +458,17 @@ func percentText(deviation float64) string {
 	return fmt.Sprintf("%+.1f%%", deviation)
 }
 
+// priceDeviationAgainst indica si el desvío juega en contra del operador:
+// comprar por encima de la mediana de compra o vender por debajo de la mediana
+// de venta. Solo esos casos generan aviso; el panel sigue mostrando también
+// los verdes a favor.
+func priceDeviationAgainst(side string, deviation float64) bool {
+	if side == "sell" {
+		return deviation < 0
+	}
+	return deviation > 0
+}
+
 // deviationIcon pinta en verde lo que va dentro del umbral o a favor, y en
 // rojo lo que se alejó en contra del operador.
 func deviationIcon(side string, deviation float64, valid bool, threshold float64) string {
@@ -477,7 +490,7 @@ func (runtime *telegramRuntime) priceAlertMessage(
 	settings priceAlertSettings,
 ) (string, notifier.InlineKeyboard) {
 	var builder strings.Builder
-	fmt.Fprintf(&builder, "⚠️ Desvíos de precio · %d afectado(s)\n\n", len(candidates))
+	fmt.Fprintf(&builder, "⚠️ Desvíos de precio · %d en contra\n\n", len(candidates))
 
 	hunting := make([]priceAlertCandidate, 0, len(candidates))
 	offers := make([]priceAlertCandidate, 0, len(candidates))

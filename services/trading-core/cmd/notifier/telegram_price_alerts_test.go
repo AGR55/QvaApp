@@ -67,7 +67,7 @@ func newPriceAlertTestRuntime(t *testing.T) *priceAlertTestEnv {
 					},
 					map[string]any{
 						"uuid": "offer-sell", "type": "sell", "coin": "CLASICA",
-						"amount": 100.0, "receive": 120.0, "rate": 1.20, "status": "open",
+						"amount": 100.0, "receive": 100.0, "rate": 1.00, "status": "open",
 						"availableAmount": 40.0, "reservedAmount": 0.0,
 						"offerKind": "flexible", "orderMin": 5.0, "orderMax": 20.0,
 					},
@@ -137,7 +137,7 @@ func TestPriceAlertCheckSendsOneConsolidatedMessage(t *testing.T) {
 	env.mu.Unlock()
 	text := asString(message["text"])
 	for _, fragment := range []string{
-		"Desvíos de precio · 4 afectado(s)", "🎯 Cacerías", "💼 Ofertas propias",
+		"Desvíos de precio · 4 en contra", "🎯 Cacerías", "💼 Ofertas propias",
 		"Clásica compra", "Clásica venta", "disp. 40.00",
 	} {
 		if !strings.Contains(text, fragment) {
