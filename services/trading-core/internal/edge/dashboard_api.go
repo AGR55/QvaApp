@@ -122,6 +122,7 @@ type dashboardWebSnapshot struct {
 	Market               map[string]any         `json:"market"`
 	Budget               map[string]any         `json:"budget"`
 	Averages             map[string]any         `json:"averages"`
+	PriceAlerts          dashboardPriceAlerts   `json:"priceAlerts"`
 	Freshness            map[string]any         `json:"freshness"`
 	MarketHistory        []any                  `json:"marketHistory"`
 	Balance              float64                `json:"balance"`
@@ -404,6 +405,7 @@ func (api *DashboardAPI) webSnapshot(ctx context.Context, summary DashboardSumma
 			Available: balance, Reported: balance,
 		}
 	}
+	snapshot.PriceAlerts = api.priceAlerts(ctx, snapshot.Markets, snapshot.Market, snapshot.Averages)
 	return snapshot
 }
 
