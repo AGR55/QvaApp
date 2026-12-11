@@ -43,10 +43,10 @@ type telegramRuntime struct {
 	// (umbral, silencio e intervalo) se persiste en shadow.runtime_settings.
 	alertDefaults     priceAlertSettings
 	priceAlertsSent   atomic.Uint64
+	priceAlertItems   atomic.Uint64
 	priceAlertChecks  atomic.Uint64
 	priceAlertRunMu   sync.Mutex
 	priceAlertMu      sync.Mutex
-	priceAlertState   map[string]priceAlertState
 	priceAlertSession map[string]priceAlertSession
 	priceAlertReady   bool
 	priceAlertConfig  priceAlertSettings
@@ -360,7 +360,7 @@ Cacerías:
 
 Avisos de precio:
 /alerts · /alerts on|off · /alerts 3
-/alerts cooldown 30 · /alerts interval 180
+/alerts cooldown 60 · /alerts interval 180
 
 Control:
 /pause · /resume
@@ -391,7 +391,8 @@ func (runtime *telegramRuntime) dashboardText(ctx context.Context) (string, noti
 		return "❌ No se pudo leer el panel: " + err.Error(), mainMenu()
 	}
 	config, _ := runtime.edge.config(ctx)
-	text := fmt.Sprintf(`📊 QvaApply
+	var builder strings.Builder
+	fmt.Fprintf(&builder, `📊 QvaApply
 
 💰 QUSD disponible: %s
 💼 Ofertas propias: %d
@@ -407,7 +408,67 @@ func (runtime *telegramRuntime) dashboardText(ctx context.Context) (string, noti
 		statusWord(boolValue(config, "buyRunning")),
 		statusWord(boolValue(config, "sellRunning")),
 	)
-	return text, mainMenu()
+	if summary := priceDeviationPanel(dashboard, config, runtime.priceAlertSettingsSnapshot().Percent); summary != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(summary)
+	}
+	return builder.String(), mainMenu()
+}
+
+// priceDeviationPanel resume los desvíos de las cacerías en el panel
+// principal. Verde si el precio está dentro del umbral o a favor; rojo si se
+// alejó en contra.
+func priceDeviationPanel(dashboard, config map[string]any, threshold float64) string {
+	markets := asList(config["markets"])
+	averages := asMap(dashboard["averages"])
+	if len(markets) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("📉 Desvíos vs mediana\n")
+	shown := 0
+	for _, item := range markets {
+		if shown >= 5 {
+			break
+		}
+		market := asMap(item)
+		if !asBool(market["active"]) {
+			continue
+		}
+		code := asString(market["code"])
+		if code == "" {
+			continue
+		}
+		buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, code)
+		average := asMap(averages[code])
+		buyReference, _ := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
+		sellReference, _ := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
+		buyDeviation, buyValid := priceDeviation(asFloat(market["buyMaxRate"]), buyReference)
+		sellDeviation, sellValid := priceDeviation(asFloat(market["sellMinRate"]), sellReference)
+		label := asString(market["label"])
+		if label == "" {
+			label = code
+		}
+		fmt.Fprintf(&builder, "• %s: compra %s %s · venta %s %s\n",
+			label,
+			percentOrDash(buyDeviation, buyValid),
+			deviationIcon("buy", buyDeviation, buyValid, threshold),
+			percentOrDash(sellDeviation, sellValid),
+			deviationIcon("sell", sellDeviation, sellValid, threshold))
+		shown++
+	}
+	if shown == 0 {
+		return ""
+	}
+	builder.WriteString("🟢 dentro del umbral o a favor · 🔴 desvío en contra")
+	return builder.String()
+}
+
+func percentOrDash(deviation float64, valid bool) string {
+	if !valid {
+		return "—"
+	}
+	return percentText(deviation)
 }
 
 func (runtime *telegramRuntime) balanceText(ctx context.Context) (string, notifier.InlineKeyboard) {
@@ -626,6 +687,7 @@ func (runtime *telegramRuntime) huntingPanelWith(ctx context.Context, notice str
 	hunting := asMap(config["hunting"])
 	buyRunning := asBool(hunting["buyRunning"])
 	sellRunning := asBool(hunting["sellRunning"])
+	threshold := runtime.priceAlertSettingsSnapshot().Percent
 	var builder strings.Builder
 	builder.WriteString("🎯 Cacerías automáticas\n\n")
 	fmt.Fprintf(&builder, "🌐 Compra global: %s\n🌐 Venta global: %s\n\n",
@@ -642,15 +704,21 @@ func (runtime *telegramRuntime) huntingPanelWith(ctx context.Context, notice str
 		// Cada precio se compara con la mediana de su propio lado.
 		buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
 		sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
+		buyDeviation, buyValid := priceDeviation(asFloat(market["buyMaxRate"]), buyMedian)
+		sellDeviation, sellValid := priceDeviation(asFloat(market["sellMinRate"]), sellMedian)
 		icon := "⚪"
 		if asBool(market["active"]) {
 			icon = "🟢"
 		}
 		fmt.Fprintf(&builder, "%s %s\n", icon, asString(market["label"]))
 		fmt.Fprintf(&builder, "   🔵 %s · ≤ %s\n", effectiveStatus(market, "huntBuyEnabled", buyRunning), rateText(asFloat(market["buyMaxRate"])))
-		fmt.Fprintf(&builder, "      mediana compra %s · %s\n", medianLabel(buyMedian), buyCountLabel)
+		fmt.Fprintf(&builder, "      mediana compra %s · %s · %s %s\n",
+			medianLabel(buyMedian), buyCountLabel,
+			percentOrDash(buyDeviation, buyValid), deviationIcon("buy", buyDeviation, buyValid, threshold))
 		fmt.Fprintf(&builder, "   🟢 %s · ≥ %s\n", effectiveStatus(market, "huntSellEnabled", sellRunning), rateText(asFloat(market["sellMinRate"])))
-		fmt.Fprintf(&builder, "      mediana venta %s · %s\n\n", medianLabel(sellMedian), sellCountLabel)
+		fmt.Fprintf(&builder, "      mediana venta %s · %s · %s %s\n\n",
+			medianLabel(sellMedian), sellCountLabel,
+			percentOrDash(sellDeviation, sellValid), deviationIcon("sell", sellDeviation, sellValid, threshold))
 	}
 	builder.WriteString("Mediana de referencia y número de ofertas abiertas por lado. Toca un mercado para ajustar precios o pausar sus cacerías.")
 	if notice != "" {
@@ -710,15 +778,20 @@ func (runtime *telegramRuntime) marketPanelWith(ctx context.Context, code, notic
 	}
 	fmt.Fprintf(&builder, "🎯 Cacería · %s\n", asString(market["label"]))
 	fmt.Fprintf(&builder, "Mercado: %s · %s\n\n", marketState, currency)
+	threshold := runtime.priceAlertSettingsSnapshot().Percent
 	buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, marketCode)
 	buyMedian, buyCountLabel := marketReferenceMedian(average, "buy", buyCount, sellCount, liveBuy, liveSell)
 	sellMedian, sellCountLabel := marketReferenceMedian(average, "sell", buyCount, sellCount, liveBuy, liveSell)
-	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana compra %s · %s\n",
+	buyDeviation, buyValid := priceDeviation(asFloat(market["buyMaxRate"]), buyMedian)
+	sellDeviation, sellValid := priceDeviation(asFloat(market["sellMinRate"]), sellMedian)
+	fmt.Fprintf(&builder, "🔵 Compra: %s\n   Máximo %s %s/QUSD · mediana compra %s · %s · %s %s\n",
 		effectiveStatus(market, "huntBuyEnabled", buyRunning),
-		rateText(asFloat(market["buyMaxRate"])), currency, medianLabel(buyMedian), buyCountLabel)
-	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana venta %s · %s\n\n",
+		rateText(asFloat(market["buyMaxRate"])), currency, medianLabel(buyMedian), buyCountLabel,
+		percentOrDash(buyDeviation, buyValid), deviationIcon("buy", buyDeviation, buyValid, threshold))
+	fmt.Fprintf(&builder, "🟢 Venta: %s\n   Mínimo %s %s/QUSD · mediana venta %s · %s · %s %s\n\n",
 		effectiveStatus(market, "huntSellEnabled", sellRunning),
-		rateText(asFloat(market["sellMinRate"])), currency, medianLabel(sellMedian), sellCountLabel)
+		rateText(asFloat(market["sellMinRate"])), currency, medianLabel(sellMedian), sellCountLabel,
+		percentOrDash(sellDeviation, sellValid), deviationIcon("sell", sellDeviation, sellValid, threshold))
 	fmt.Fprintf(&builder, "Fiat: %s %s · Mín %s · Máx %s QUSD · Fee %s%%\n",
 		money(asFloat(market["fiatBalance"])), currency,
 		money(asFloat(market["purchaseMinQusd"])), money(asFloat(market["purchaseMaxQusd"])),
@@ -1377,7 +1450,6 @@ func (runtime *telegramRuntime) setRate(ctx context.Context, args []string) (str
 	if err := runtime.edge.send(ctx, http.MethodPut, "/api/hunting", map[string]any{"market": market}); err != nil {
 		return "❌ " + err.Error(), nil
 	}
-	runtime.clearPriceAlert(huntAlertKey(code, side))
 	return fmt.Sprintf("✅ %s: %s actualizado a %s.", code, side, rateText(rate)), nil
 }
 

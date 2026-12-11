@@ -179,7 +179,6 @@ func (runtime *telegramRuntime) confirmRate(ctx context.Context, chat, token str
 	}); err != nil {
 		return "❌ " + err.Error(), nil
 	}
-	runtime.clearPriceAlert(huntAlertKey(session.Coin, session.Side))
 	return runtime.marketPanelWith(ctx, session.Coin,
 		fmt.Sprintf("✅ %s actualizada a %s.", sideRateLabel(session.Side), rateText(value)))
 }

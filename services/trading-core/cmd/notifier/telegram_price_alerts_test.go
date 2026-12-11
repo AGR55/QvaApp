@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/AGR55/QvaApp/services/trading-core/internal/notifier"
 )
@@ -121,29 +122,72 @@ func (env *priceAlertTestEnv) telegramCount() int {
 	return len(env.telegram)
 }
 
-func TestPriceAlertCheckSendsHuntingAndOwnOfferAlerts(t *testing.T) {
+func TestPriceAlertCheckSendsOneConsolidatedMessage(t *testing.T) {
 	env := newPriceAlertTestRuntime(t)
 	ctx := context.Background()
-	if sent := env.runtime.checkPriceAlerts(ctx); sent != 4 {
-		t.Fatalf("avisos enviados = %d, quiero 4", sent)
+	sent, affected := env.runtime.checkPriceAlerts(ctx, false)
+	if sent != 1 || affected != 4 {
+		t.Fatalf("enviados=%d afectados=%d, quiero 1/4", sent, affected)
 	}
-	texts := make([]string, 0, 4)
 	env.mu.Lock()
-	for _, body := range env.telegram {
-		texts = append(texts, asString(body["text"]))
+	if len(env.telegram) != 1 {
+		t.Fatalf("mensajes Telegram = %d, quiero 1", len(env.telegram))
 	}
+	message := env.telegram[0]
 	env.mu.Unlock()
-	joined := strings.Join(texts, "\n")
+	text := asString(message["text"])
 	for _, fragment := range []string{
-		"Cacería compra", "Cacería venta", "Oferta propia compra", "Oferta propia venta",
-		"Desvío:", "Ajusta a la mediana", "Mediana de venta", "Mediana de compra",
+		"Desvíos de precio · 4 afectado(s)", "🎯 Cacerías", "💼 Ofertas propias",
+		"Clásica compra", "Clásica venta", "disp. 40.00",
 	} {
-		if !strings.Contains(joined, fragment) {
-			t.Fatalf("faltó %q en los avisos:\n%s", fragment, joined)
+		if !strings.Contains(text, fragment) {
+			t.Fatalf("faltó %q en el aviso:\n%s", fragment, text)
 		}
 	}
-	if sent := env.runtime.checkPriceAlerts(ctx); sent != 0 {
-		t.Fatalf("el segundo chequeo no debía repetir avisos: %d", sent)
+	markup := asMap(message["reply_markup"])
+	rows := asList(markup["inline_keyboard"])
+	if len(rows) != 6 {
+		t.Fatalf("filas de botones = %d, quiero 6: %#v", len(rows), rows)
+	}
+	callbacks := make([]string, 0, 8)
+	for _, row := range rows {
+		for _, button := range asList(row) {
+			callbacks = append(callbacks, asString(asMap(button)["callback_data"]))
+		}
+	}
+	joined := strings.Join(callbacks, " ")
+	for _, fragment := range []string{
+		"price:auto:hunt:CLASICA:buy", "price:auto:hunt:CLASICA:sell",
+		"price:ask:hunt:CLASICA:buy", "price:ask:hunt:CLASICA:sell",
+		"price:auto:offer:offer-buy", "price:auto:offer:offer-sell",
+		"price:mute:all",
+	} {
+		if !strings.Contains(joined, fragment) {
+			t.Fatalf("faltó el botón %q: %s", fragment, joined)
+		}
+	}
+	if sent, affected := env.runtime.checkPriceAlerts(ctx, false); sent != 0 || affected != 4 {
+		t.Fatalf("el segundo chequeo no debía enviar: enviados=%d afectados=%d", sent, affected)
+	}
+	_, _ = env.runtime.updatePriceAlertSettings(ctx, func(settings *priceAlertSettings) {
+		settings.LastAlertAt = time.Now().Add(-61 * time.Minute)
+	})
+	if sent, affected := env.runtime.checkPriceAlerts(ctx, false); sent != 1 || affected != 4 {
+		t.Fatalf("tras una hora debía enviar: enviados=%d afectados=%d", sent, affected)
+	}
+}
+
+func TestPriceAlertForceCheckBypassesFrequency(t *testing.T) {
+	env := newPriceAlertTestRuntime(t)
+	ctx := context.Background()
+	if sent, _ := env.runtime.checkPriceAlerts(ctx, false); sent != 1 {
+		t.Fatal("el primer aviso debía enviarse")
+	}
+	if sent, _ := env.runtime.checkPriceAlerts(ctx, false); sent != 0 {
+		t.Fatal("el segundo aviso no debía enviarse")
+	}
+	if sent, affected := env.runtime.checkPriceAlerts(ctx, true); sent != 1 || affected != 4 {
+		t.Fatalf("la revisión manual debía enviar: enviados=%d afectados=%d", sent, affected)
 	}
 }
 
@@ -243,8 +287,23 @@ func TestPriceAlertSettingsCommandPersistsInMemory(t *testing.T) {
 	if !strings.Contains(text, "Estado: pausados") {
 		t.Fatalf("texto = %q", text)
 	}
-	if sent := env.runtime.checkPriceAlerts(context.Background()); sent != 0 {
+	if sent, _ := env.runtime.checkPriceAlerts(context.Background(), false); sent != 0 {
 		t.Fatalf("con avisos pausados no se envía nada: %d", sent)
+	}
+	if !strings.Contains(text, "Aviso consolidado: máximo 1 cada 60 min") {
+		t.Fatalf("texto sin frecuencia consolidada: %q", text)
+	}
+}
+
+func TestDashboardTextShowsDeviationReferences(t *testing.T) {
+	runtime, _, _ := newRateTestRuntime(t)
+	text, _ := runtime.dashboardText(context.Background())
+	for _, fragment := range []string{
+		"📉 Desvíos vs mediana", "compra", "venta", "🟢", "+0.9%",
+	} {
+		if !strings.Contains(text, fragment) {
+			t.Fatalf("faltó %q en el panel:\n%s", fragment, text)
+		}
 	}
 }
 

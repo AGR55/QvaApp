@@ -136,8 +136,8 @@ func loadConfig() (config, error) {
 	}
 	if raw := strings.TrimSpace(os.Getenv("PRICE_ALERT_COOLDOWN_MINUTES")); raw != "" {
 		value, err := strconv.Atoi(raw)
-		if err != nil || value < 1 || value > 7*24*60 {
-			return config{}, fmt.Errorf("PRICE_ALERT_COOLDOWN_MINUTES debe estar entre 1 y 10080")
+		if err != nil || value < 60 || value > 7*24*60 {
+			return config{}, fmt.Errorf("PRICE_ALERT_COOLDOWN_MINUTES debe estar entre 60 y 10080")
 		}
 		cfg.PriceAlertCooldown = time.Duration(value) * time.Minute
 	}
@@ -508,7 +508,8 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP notifier_send_ms_total Tiempo acumulado de envío a Telegram (ms).\n# TYPE notifier_send_ms_total counter\nnotifier_send_ms_total %d\n", service.sendMS.Load())
 	if service.telegram != nil {
 		fmt.Fprintf(w, "# HELP notifier_price_alert_checks_total Revisiones de desvío de precio.\n# TYPE notifier_price_alert_checks_total counter\nnotifier_price_alert_checks_total %d\n", service.telegram.priceAlertChecks.Load())
-		fmt.Fprintf(w, "# HELP notifier_price_alerts_total Avisos de desvío de precio enviados.\n# TYPE notifier_price_alerts_total counter\nnotifier_price_alerts_total %d\n", service.telegram.priceAlertsSent.Load())
+		fmt.Fprintf(w, "# HELP notifier_price_alerts_total Avisos consolidados de desvío de precio enviados.\n# TYPE notifier_price_alerts_total counter\nnotifier_price_alerts_total %d\n", service.telegram.priceAlertsSent.Load())
+		fmt.Fprintf(w, "# HELP notifier_price_alert_items_total Desvíos incluidos en avisos consolidados.\n# TYPE notifier_price_alert_items_total counter\nnotifier_price_alert_items_total %d\n", service.telegram.priceAlertItems.Load())
 	}
 }
 

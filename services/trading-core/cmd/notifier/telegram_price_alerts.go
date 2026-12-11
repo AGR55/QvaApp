@@ -21,17 +21,20 @@ const (
 
 	defaultPriceAlertPercent  = 3.0
 	defaultPriceAlertInterval = 3 * time.Minute
-	defaultPriceAlertCooldown = 30 * time.Minute
+	defaultPriceAlertCooldown = 60 * time.Minute
 	priceAlertSessionTTL      = 10 * time.Minute
 )
 
 // priceAlertSettings es la configuración efectiva de los avisos. Se persiste
-// en shadow.runtime_settings para que un reinicio no pierda el umbral.
+// en shadow.runtime_settings para que un reinicio no pierda el umbral ni la
+// hora del último aviso consolidado.
 type priceAlertSettings struct {
-	Enabled  bool
-	Percent  float64
-	Cooldown time.Duration
-	Interval time.Duration
+	Enabled     bool
+	Percent     float64
+	Cooldown    time.Duration
+	Interval    time.Duration
+	LastAlertAt time.Time
+	MutedUntil  time.Time
 }
 
 type priceAlertSettingsDTO struct {
@@ -39,15 +42,8 @@ type priceAlertSettingsDTO struct {
 	Percent         *float64 `json:"percent"`
 	CooldownMinutes *float64 `json:"cooldownMinutes"`
 	IntervalSeconds *float64 `json:"intervalSeconds"`
-}
-
-// priceAlertState recuerda el último aviso enviado para no repetirlo en cada
-// revisión y permite silenciar una oferta o un lado del mercado.
-type priceAlertState struct {
-	SentAt        time.Time
-	Deviation     float64
-	Rate          float64
-	SilencedUntil time.Time
+	LastAlertAt     *int64   `json:"lastAlertAt,omitempty"`
+	MutedUntil      *int64   `json:"mutedUntil,omitempty"`
 }
 
 // priceAlertSession captura el siguiente mensaje de texto como la tasa o el
@@ -62,7 +58,6 @@ type priceAlertSession struct {
 
 // priceAlertCandidate es un precio que se alejó de la mediana y merece aviso.
 type priceAlertCandidate struct {
-	Key        string
 	Kind       string
 	Coin       string
 	Side       string
@@ -85,7 +80,7 @@ func (runtime *telegramRuntime) configuredPriceAlertDefaults() priceAlertSetting
 	if settings.Percent <= 0 || settings.Percent > 100 || math.IsNaN(settings.Percent) {
 		settings.Percent = defaultPriceAlertPercent
 	}
-	if settings.Cooldown < time.Minute || settings.Cooldown > 7*24*time.Hour {
+	if settings.Cooldown < time.Hour || settings.Cooldown > 7*24*time.Hour {
 		settings.Cooldown = defaultPriceAlertCooldown
 	}
 	if settings.Interval < 30*time.Second || settings.Interval > time.Hour {
@@ -101,7 +96,7 @@ func normalizePriceAlertSettings(settings *priceAlertSettings) {
 	if settings.Percent <= 0 || settings.Percent > 100 || math.IsNaN(settings.Percent) {
 		settings.Percent = defaultPriceAlertPercent
 	}
-	if settings.Cooldown < time.Minute || settings.Cooldown > 7*24*time.Hour {
+	if settings.Cooldown < time.Hour || settings.Cooldown > 7*24*time.Hour {
 		settings.Cooldown = defaultPriceAlertCooldown
 	}
 	if settings.Interval < 30*time.Second || settings.Interval > time.Hour {
@@ -110,12 +105,19 @@ func normalizePriceAlertSettings(settings *priceAlertSettings) {
 }
 
 func (settings priceAlertSettings) dto() priceAlertSettingsDTO {
-	return priceAlertSettingsDTO{
+	dto := priceAlertSettingsDTO{
 		Enabled:         boolPointer(settings.Enabled),
 		Percent:         floatPointer(settings.Percent),
 		CooldownMinutes: floatPointer(settings.Cooldown.Minutes()),
 		IntervalSeconds: floatPointer(settings.Interval.Seconds()),
 	}
+	if !settings.LastAlertAt.IsZero() {
+		dto.LastAlertAt = int64Pointer(settings.LastAlertAt.UnixMilli())
+	}
+	if !settings.MutedUntil.IsZero() {
+		dto.MutedUntil = int64Pointer(settings.MutedUntil.UnixMilli())
+	}
+	return dto
 }
 
 func (runtime *telegramRuntime) applyPriceAlertDTO(
@@ -134,12 +136,19 @@ func (runtime *telegramRuntime) applyPriceAlertDTO(
 	if dto.IntervalSeconds != nil {
 		settings.Interval = time.Duration(*dto.IntervalSeconds * float64(time.Second))
 	}
+	if dto.LastAlertAt != nil {
+		settings.LastAlertAt = time.UnixMilli(*dto.LastAlertAt)
+	}
+	if dto.MutedUntil != nil {
+		settings.MutedUntil = time.UnixMilli(*dto.MutedUntil)
+	}
 	normalizePriceAlertSettings(&settings)
 	return settings
 }
 
 func boolPointer(value bool) *bool        { return &value }
 func floatPointer(value float64) *float64 { return &value }
+func int64Pointer(value int64) *int64     { return &value }
 
 // loadPriceAlertSettings lee la configuración persistida. Si no existe usa los
 // valores por defecto del proceso.
@@ -238,7 +247,7 @@ func (runtime *telegramRuntime) RunPriceAlerts(ctx context.Context) {
 		return
 	case <-time.After(30 * time.Second):
 	}
-	runtime.checkPriceAlerts(ctx)
+	runtime.checkPriceAlerts(ctx, false)
 	for {
 		interval := runtime.priceAlertSettingsSnapshot().Interval
 		if interval < 30*time.Second {
@@ -251,29 +260,71 @@ func (runtime *telegramRuntime) RunPriceAlerts(ctx context.Context) {
 			return
 		case <-timer.C:
 		}
-		runtime.checkPriceAlerts(ctx)
+		runtime.checkPriceAlerts(ctx, false)
 	}
 }
 
-func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
+func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context, force bool) (int, int) {
 	runtime.priceAlertRunMu.Lock()
 	defer runtime.priceAlertRunMu.Unlock()
 	runtime.priceAlertChecks.Add(1)
 
 	settings := runtime.priceAlertSettingsSnapshot()
 	if !settings.Enabled || runtime.client == nil || runtime.adminChatID == 0 {
-		return 0
+		return 0, 0
 	}
 	config, err := runtime.edge.config(ctx)
 	if err != nil {
 		runtime.logger.Warn("aviso de precio: no se pudo leer la configuración", "error", err)
-		return 0
+		return 0, 0
 	}
 	dashboard, err := runtime.edge.dashboard(ctx)
 	if err != nil {
 		runtime.logger.Warn("aviso de precio: no se pudo leer el panel", "error", err)
-		return 0
+		return 0, 0
 	}
+	candidates := runtime.priceAlertCandidates(config, dashboard, settings.Percent)
+	if len(candidates) == 0 {
+		return 0, 0
+	}
+	now := time.Now()
+	if !force && !consolidatedAlertDue(settings, now) {
+		return 0, len(candidates)
+	}
+	text, keyboard := runtime.priceAlertMessage(candidates, settings)
+	chat := strconv.FormatInt(runtime.adminChatID, 10)
+	if err := runtime.client.SendMenu(ctx, chat, text, keyboard); err != nil {
+		runtime.logger.Warn("no se pudo enviar el aviso consolidado de precio", "error", err)
+		return 0, len(candidates)
+	}
+	_, _ = runtime.updatePriceAlertSettings(ctx, func(current *priceAlertSettings) {
+		current.LastAlertAt = now
+		current.MutedUntil = time.Time{}
+	})
+	runtime.priceAlertsSent.Add(1)
+	runtime.priceAlertItems.Add(uint64(len(candidates)))
+	runtime.logger.Info("aviso consolidado de precio enviado",
+		"affected", len(candidates), "force", force)
+	return 1, len(candidates)
+}
+
+// consolidatedAlertDue limita los avisos a uno por intervalo de espera. El
+// chequeo sigue corriendo cada pocos minutos para detectar cambios, pero el
+// mensaje al operador no se repite antes de tiempo.
+func consolidatedAlertDue(settings priceAlertSettings, now time.Time) bool {
+	if now.Before(settings.MutedUntil) {
+		return false
+	}
+	if settings.LastAlertAt.IsZero() {
+		return true
+	}
+	return now.Sub(settings.LastAlertAt) >= settings.Cooldown
+}
+
+func (runtime *telegramRuntime) priceAlertCandidates(
+	config, dashboard map[string]any,
+	threshold float64,
+) []priceAlertCandidate {
 	markets := asList(config["markets"])
 	averages := asMap(dashboard["averages"])
 	globalHunting := asMap(config["hunting"])
@@ -306,17 +357,12 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 			current := asFloat(market[field])
 			reference, countLabel := marketReferenceMedian(
 				average, side, buyCount, sellCount, liveBuy, liveSell)
-			if current <= 0 || reference <= 0 {
-				continue
-			}
-			deviation := priceDeviationPercent(current, reference)
-			key := huntAlertKey(code, side)
-			if math.Abs(deviation) < settings.Percent {
-				runtime.clearPriceAlert(key)
+			deviation, valid := priceDeviation(current, reference)
+			if !valid || math.Abs(deviation) < threshold {
 				continue
 			}
 			candidates = append(candidates, priceAlertCandidate{
-				Key: key, Kind: "hunt", Coin: code, Side: side,
+				Kind: "hunt", Coin: code, Side: side,
 				Label: label, Currency: currency,
 				Current: current, Reference: reference, CountLabel: countLabel,
 				Deviation: deviation,
@@ -324,14 +370,12 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 		}
 	}
 
-	ownUUIDs := make(map[string]struct{})
 	for _, item := range asList(dashboard["ownOffers"]) {
 		offer := asMap(item)
 		uuid := asString(offer["uuid"])
 		if uuid == "" {
 			continue
 		}
-		ownUUIDs[uuid] = struct{}{}
 		status := asString(offer["status"])
 		if status != "" && status != "open" {
 			continue
@@ -346,9 +390,6 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 			continue
 		}
 		current := asFloat(offer["rate"])
-		if current <= 0 {
-			continue
-		}
 		offerKind := asString(offer["offerKind"])
 		if offerKind == "" {
 			offerKind = "fixed"
@@ -359,24 +400,17 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 			if available <= 0 {
 				continue
 			}
-		} else {
-			if asFloat(offer["amount"]) <= 0 || reserved > 0 {
-				// Editar una fija con una orden en curso podría alterar el
-				// saldo comprometido; se espera a que quede libre.
-				continue
-			}
+		} else if asFloat(offer["amount"]) <= 0 || reserved > 0 {
+			// Editar una fija con una orden en curso podría alterar el saldo
+			// comprometido; se espera a que quede libre.
+			continue
 		}
 		buyCount, sellCount, liveBuy, liveSell := offerStats(dashboard, coin)
 		average := asMap(averages[coin])
 		reference, countLabel := marketReferenceMedian(
 			average, offerType, buyCount, sellCount, liveBuy, liveSell)
-		if reference <= 0 {
-			continue
-		}
-		deviation := priceDeviationPercent(current, reference)
-		key := offerAlertKey(uuid)
-		if math.Abs(deviation) < settings.Percent {
-			runtime.clearPriceAlert(key)
+		deviation, valid := priceDeviation(current, reference)
+		if !valid || math.Abs(deviation) < threshold {
 			continue
 		}
 		label := asString(market["label"])
@@ -384,7 +418,7 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 			label = coin
 		}
 		candidates = append(candidates, priceAlertCandidate{
-			Key: key, Kind: "offer", Coin: coin, Side: offerType,
+			Kind: "offer", Coin: coin, Side: offerType,
 			OfferUUID: uuid, Label: label, Currency: asString(market["currency"]),
 			Current: current, Reference: reference, CountLabel: countLabel,
 			Deviation: deviation, Amount: asFloat(offer["amount"]),
@@ -392,27 +426,7 @@ func (runtime *telegramRuntime) checkPriceAlerts(ctx context.Context) int {
 			OrderMin: asFloat(offer["orderMin"]), OrderMax: asFloat(offer["orderMax"]),
 		})
 	}
-
-	sent := 0
-	for _, candidate := range candidates {
-		if !runtime.shouldSendPriceAlert(candidate.Key, candidate.Deviation, settings) {
-			continue
-		}
-		text, keyboard := runtime.priceAlertMessage(candidate)
-		chat := strconv.FormatInt(runtime.adminChatID, 10)
-		if err := runtime.client.SendMenu(ctx, chat, text, keyboard); err != nil {
-			runtime.logger.Warn("no se pudo enviar aviso de precio",
-				"key", candidate.Key, "error", err)
-			continue
-		}
-		runtime.markPriceAlertSent(candidate.Key, candidate.Deviation, candidate.Current)
-		runtime.priceAlertsSent.Add(1)
-		sent++
-		runtime.logger.Info("aviso de precio enviado",
-			"key", candidate.Key, "deviation", candidate.Deviation)
-	}
-	runtime.cleanupPriceAlerts(ownUUIDs)
-	return sent
+	return candidates
 }
 
 func huntingSideEnabled(market, global map[string]any, side string) bool {
@@ -431,69 +445,129 @@ func huntingSideEnabled(market, global map[string]any, side string) bool {
 	return true
 }
 
-func priceDeviationPercent(current, reference float64) float64 {
-	if reference <= 0 {
-		return 0
+func priceDeviation(current, reference float64) (float64, bool) {
+	if current <= 0 || reference <= 0 {
+		return 0, false
 	}
-	return (current - reference) / reference * 100
+	return (current - reference) / reference * 100, true
+}
+
+func percentText(deviation float64) string {
+	return fmt.Sprintf("%+.1f%%", deviation)
+}
+
+// deviationIcon pinta en verde lo que va dentro del umbral o a favor, y en
+// rojo lo que se alejó en contra del operador.
+func deviationIcon(side string, deviation float64, valid bool, threshold float64) string {
+	if !valid {
+		return "⚪"
+	}
+	if threshold <= 0 {
+		threshold = defaultPriceAlertPercent
+	}
+	favorable := (side == "buy" && deviation <= 0) || (side == "sell" && deviation >= 0)
+	if favorable || math.Abs(deviation) < threshold {
+		return "🟢"
+	}
+	return "🔴"
 }
 
 func (runtime *telegramRuntime) priceAlertMessage(
-	candidate priceAlertCandidate,
+	candidates []priceAlertCandidate,
+	settings priceAlertSettings,
 ) (string, notifier.InlineKeyboard) {
 	var builder strings.Builder
-	if candidate.Kind == "hunt" {
-		fmt.Fprintf(&builder, "⚠️ Desvío de precio · 🎯 Cacería %s\n", strings.ToLower(sideLabel(candidate.Side)))
-	} else {
-		fmt.Fprintf(&builder, "⚠️ Desvío de precio · 💼 Oferta propia %s\n", strings.ToLower(sideLabel(candidate.Side)))
-	}
-	fmt.Fprintf(&builder, "%s · %s\n\n", candidate.Label, candidate.Currency)
-	if candidate.Kind == "hunt" {
-		fmt.Fprintf(&builder, "Tu %s: %s %s/QUSD\n",
-			huntRateLabel(candidate.Side), rateText(candidate.Current), candidate.Currency)
-	} else {
-		fmt.Fprintf(&builder, "Tu tasa: %s %s/QUSD\n",
-			rateText(candidate.Current), candidate.Currency)
-		if candidate.OfferKind == "flexible" {
-			fmt.Fprintf(&builder, "Disponible: %s QUSD · rango %s–%s\n",
-				money(candidate.Available), money(candidate.OrderMin), money(candidate.OrderMax))
-		} else {
-			fmt.Fprintf(&builder, "Importe: %s QUSD\n", money(candidate.Amount))
-		}
-	}
-	fmt.Fprintf(&builder, "Mediana de %s: %s %s/QUSD (%s)\n",
-		medianSideLabel(candidate.Side), rateText(candidate.Reference),
-		candidate.Currency, candidate.CountLabel)
-	fmt.Fprintf(&builder, "Desvío: %+.1f%% (%s)\n\n",
-		candidate.Deviation, deviationWord(candidate.Deviation))
-	builder.WriteString("Ajusta a la mediana o escribe la tasa exacta.")
+	fmt.Fprintf(&builder, "⚠️ Desvíos de precio · %d afectado(s)\n\n", len(candidates))
 
-	var keyboard notifier.InlineKeyboard
-	if candidate.Kind == "hunt" {
-		keyboard = notifier.InlineKeyboard{
-			{
-				{Text: "🎯 Ajustar a mediana", CallbackData: "price:auto:hunt:" + candidate.Coin + ":" + candidate.Side},
-				{Text: "✏️ Escribir tasa", CallbackData: "price:ask:hunt:" + candidate.Coin + ":" + candidate.Side},
-			},
-			{{Text: "🔕 Silenciar", CallbackData: "price:mute:hunt:" + candidate.Coin + ":" + candidate.Side}},
-		}
-	} else {
-		keyboard = notifier.InlineKeyboard{
-			{
-				{Text: "🎯 Ajustar a mediana", CallbackData: "price:auto:offer:" + candidate.OfferUUID},
-				{Text: "✏️ Escribir tasa", CallbackData: "price:ask:offer:" + candidate.OfferUUID},
-			},
-			{{Text: "🔕 Silenciar", CallbackData: "price:mute:offer:" + candidate.OfferUUID}},
+	hunting := make([]priceAlertCandidate, 0, len(candidates))
+	offers := make([]priceAlertCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidate.Kind == "hunt" {
+			hunting = append(hunting, candidate)
+		} else {
+			offers = append(offers, candidate)
 		}
 	}
+	if len(hunting) > 0 {
+		builder.WriteString("🎯 Cacerías\n")
+		for _, candidate := range hunting {
+			fmt.Fprintf(&builder, "• %s %s: %s vs %s (%s) · %s %s\n",
+				candidate.Label, strings.ToLower(sideLabel(candidate.Side)),
+				rateText(candidate.Current), rateText(candidate.Reference),
+				candidate.CountLabel, percentText(candidate.Deviation),
+				deviationIcon(candidate.Side, candidate.Deviation, true, settings.Percent))
+		}
+		builder.WriteString("\n")
+	}
+	if len(offers) > 0 {
+		builder.WriteString("💼 Ofertas propias\n")
+		for _, candidate := range offers {
+			extra := " · " + shortRef(candidate.OfferUUID)
+			if candidate.OfferKind == "flexible" {
+				extra += " · disp. " + money(candidate.Available)
+			}
+			fmt.Fprintf(&builder, "• %s %s%s: %s vs %s (%s) · %s %s\n",
+				candidate.Label, strings.ToLower(sideLabel(candidate.Side)), extra,
+				rateText(candidate.Current), rateText(candidate.Reference),
+				candidate.CountLabel, percentText(candidate.Deviation),
+				deviationIcon(candidate.Side, candidate.Deviation, true, settings.Percent))
+		}
+		builder.WriteString("\n")
+	}
+	builder.WriteString("Toca solo los mercados afectados para corregirlos a su mediana, o silencia este aviso.")
+
+	keyboard := notifier.InlineKeyboard{}
+	marketOrder := make([]string, 0, len(hunting))
+	marketSides := map[string]map[string]priceAlertCandidate{}
+	for _, candidate := range hunting {
+		if _, ok := marketSides[candidate.Coin]; !ok {
+			marketSides[candidate.Coin] = map[string]priceAlertCandidate{}
+			marketOrder = append(marketOrder, candidate.Coin)
+		}
+		marketSides[candidate.Coin][candidate.Side] = candidate
+	}
+	for _, coin := range marketOrder {
+		for _, side := range []string{"buy", "sell"} {
+			candidate, ok := marketSides[coin][side]
+			if !ok {
+				continue
+			}
+			label := candidate.Label + " " + strings.ToLower(sideLabel(side))
+			keyboard = append(keyboard, []notifier.InlineButton{
+				{Text: "🎯 " + label, CallbackData: "price:auto:hunt:" + candidate.Coin + ":" + side},
+				{Text: "✏️ " + label, CallbackData: "price:ask:hunt:" + candidate.Coin + ":" + side},
+			})
+		}
+	}
+	for index, candidate := range offers {
+		if index >= 4 {
+			break
+		}
+		keyboard = append(keyboard, []notifier.InlineButton{{
+			Text:         "🎯 " + candidate.Label + " " + strings.ToLower(sideLabel(candidate.Side)) + " · " + shortRef(candidate.OfferUUID),
+			CallbackData: "price:auto:offer:" + candidate.OfferUUID,
+		}})
+	}
+	if len(offers) > 0 {
+		keyboard = append(keyboard, []notifier.InlineButton{
+			{Text: "✏️ Tasa de ofertas", CallbackData: "nav:offers"},
+		})
+	}
+	keyboard = append(keyboard, []notifier.InlineButton{
+		{Text: "🔕 Silenciar " + durationMinutesText(settings.Cooldown), CallbackData: "price:mute:all"},
+		{Text: "‹ Panel", CallbackData: "nav:main"},
+	})
 	return builder.String(), keyboard
 }
 
-func huntRateLabel(side string) string {
-	if side == "sell" {
-		return "mínimo"
+func shortRef(uuid string) string {
+	if index := strings.IndexByte(uuid, '-'); index > 0 {
+		return uuid[:index]
 	}
-	return "máximo"
+	if len(uuid) > 8 {
+		return uuid[:8]
+	}
+	return uuid
 }
 
 func medianSideLabel(side string) string {
@@ -501,99 +575,6 @@ func medianSideLabel(side string) string {
 		return "venta"
 	}
 	return "compra"
-}
-
-func deviationWord(deviation float64) string {
-	if deviation >= 0 {
-		return "por encima"
-	}
-	return "por debajo"
-}
-
-func huntAlertKey(coin, side string) string {
-	return "hunt:" + strings.ToUpper(strings.TrimSpace(coin)) + ":" + strings.ToLower(strings.TrimSpace(side))
-}
-
-func offerAlertKey(uuid string) string {
-	return "offer:" + strings.TrimSpace(uuid)
-}
-
-func (runtime *telegramRuntime) shouldSendPriceAlert(
-	key string,
-	deviation float64,
-	settings priceAlertSettings,
-) bool {
-	runtime.priceAlertMu.Lock()
-	defer runtime.priceAlertMu.Unlock()
-	runtime.ensurePriceAlertStateLocked()
-	state := runtime.priceAlertState[key]
-	now := time.Now()
-	if now.Before(state.SilencedUntil) {
-		return false
-	}
-	if state.SentAt.IsZero() {
-		return true
-	}
-	if now.Sub(state.SentAt) >= settings.Cooldown {
-		return true
-	}
-	return math.Abs(deviation-state.Deviation) >= 1.0 && now.Sub(state.SentAt) >= 5*time.Minute
-}
-
-func (runtime *telegramRuntime) markPriceAlertSent(key string, deviation, rate float64) {
-	runtime.priceAlertMu.Lock()
-	defer runtime.priceAlertMu.Unlock()
-	runtime.ensurePriceAlertStateLocked()
-	runtime.priceAlertState[key] = priceAlertState{
-		SentAt: time.Now(), Deviation: deviation, Rate: rate,
-	}
-}
-
-func (runtime *telegramRuntime) clearPriceAlert(key string) {
-	runtime.priceAlertMu.Lock()
-	defer runtime.priceAlertMu.Unlock()
-	if runtime.priceAlertState == nil {
-		return
-	}
-	delete(runtime.priceAlertState, key)
-}
-
-func (runtime *telegramRuntime) silencePriceAlert(key string, duration time.Duration) {
-	runtime.priceAlertMu.Lock()
-	defer runtime.priceAlertMu.Unlock()
-	runtime.ensurePriceAlertStateLocked()
-	state := runtime.priceAlertState[key]
-	state.SilencedUntil = time.Now().Add(duration)
-	runtime.priceAlertState[key] = state
-}
-
-func (runtime *telegramRuntime) ensurePriceAlertStateLocked() {
-	if runtime.priceAlertState == nil {
-		runtime.priceAlertState = map[string]priceAlertState{}
-	}
-	if runtime.priceAlertSession == nil {
-		runtime.priceAlertSession = map[string]priceAlertSession{}
-	}
-}
-
-func (runtime *telegramRuntime) cleanupPriceAlerts(ownUUIDs map[string]struct{}) {
-	runtime.priceAlertMu.Lock()
-	defer runtime.priceAlertMu.Unlock()
-	if runtime.priceAlertState == nil {
-		return
-	}
-	now := time.Now()
-	for key, state := range runtime.priceAlertState {
-		if !state.SentAt.IsZero() && now.Sub(state.SentAt) > 7*24*time.Hour {
-			delete(runtime.priceAlertState, key)
-			continue
-		}
-		if strings.HasPrefix(key, "offer:") && !state.SentAt.IsZero() && now.Sub(state.SentAt) > time.Hour {
-			if _, ok := ownUUIDs[strings.TrimPrefix(key, "offer:")]; !ok {
-				delete(runtime.priceAlertState, key)
-			}
-		}
-	}
 }
 
 func (runtime *telegramRuntime) handlePriceAlertCallback(
@@ -611,7 +592,9 @@ func (runtime *telegramRuntime) handlePriceAlertCallback(
 	switch parts[1] {
 	case "settings":
 		return runtime.handlePriceAlertSettingsCallback(ctx, chat, parts, messageID)
-	case "auto", "ask", "mute":
+	case "mute":
+		return runtime.mutePriceAlerts(ctx)
+	case "auto", "ask":
 	default:
 		return "❌ Acción de precio inválida.", mainMenu()
 	}
@@ -630,8 +613,6 @@ func (runtime *telegramRuntime) handlePriceAlertCallback(
 			return runtime.autoCorrectHunting(ctx, coin, side)
 		case "ask":
 			return runtime.beginRateEdit(ctx, chat, messageID, coin, side)
-		case "mute":
-			return runtime.mutePriceAlert(ctx, chat, huntAlertKey(coin, side))
 		}
 	case "offer":
 		if len(parts) != 4 {
@@ -643,8 +624,6 @@ func (runtime *telegramRuntime) handlePriceAlertCallback(
 			return runtime.autoCorrectOwnOffer(ctx, uuid)
 		case "ask":
 			return runtime.beginOwnOfferRateEdit(ctx, chat, messageID, uuid)
-		case "mute":
-			return runtime.mutePriceAlert(ctx, chat, offerAlertKey(uuid))
 		}
 	}
 	return "❌ Acción de precio inválida.", mainMenu()
@@ -687,7 +666,6 @@ func (runtime *telegramRuntime) autoCorrectHunting(
 	}); err != nil {
 		return "❌ " + err.Error(), mainMenu()
 	}
-	runtime.clearPriceAlert(huntAlertKey(coin, side))
 	return runtime.marketPanelWith(ctx, coin, fmt.Sprintf(
 		"✅ %s ajustado a la mediana %s %s (%s).",
 		sideRateLabel(side), rateText(median), asString(market["currency"]), countLabel))
@@ -758,7 +736,9 @@ func (runtime *telegramRuntime) beginOwnOfferRateEdit(
 		currency, label = asString(market["currency"]), asString(market["label"])
 	}
 	runtime.priceAlertMu.Lock()
-	runtime.ensurePriceAlertStateLocked()
+	if runtime.priceAlertSession == nil {
+		runtime.priceAlertSession = map[string]priceAlertSession{}
+	}
 	runtime.priceAlertSession[chat] = priceAlertSession{
 		Kind: "offer", OfferUUID: uuid, Coin: asString(offer["coin"]),
 		MessageID: messageID, At: time.Now(),
@@ -774,13 +754,13 @@ func (runtime *telegramRuntime) beginOwnOfferRateEdit(
 		rateText(asFloat(offer["rate"])), currency), nil
 }
 
-func (runtime *telegramRuntime) mutePriceAlert(
+func (runtime *telegramRuntime) mutePriceAlerts(
 	ctx context.Context,
-	chat, key string,
 ) (string, notifier.InlineKeyboard) {
-	settings := runtime.priceAlertSettingsSnapshot()
-	runtime.silencePriceAlert(key, settings.Cooldown)
-	return fmt.Sprintf("🔕 Aviso silenciado durante %s.", durationMinutesText(settings.Cooldown)),
+	settings, _ := runtime.updatePriceAlertSettings(ctx, func(current *priceAlertSettings) {
+		current.MutedUntil = time.Now().Add(current.Cooldown)
+	})
+	return fmt.Sprintf("🔕 Avisos de precio silenciados durante %s.", durationMinutesText(settings.Cooldown)),
 		notifier.InlineKeyboard{
 			{{Text: "‹ Volver al panel", CallbackData: "nav:main"}},
 		}
@@ -959,7 +939,6 @@ func (runtime *telegramRuntime) applyOwnOfferRate(
 	if err := runtime.edge.send(ctx, http.MethodPut, "/api/offers/"+uuid, payload); err != nil {
 		return 0, err
 	}
-	runtime.clearPriceAlert(offerAlertKey(uuid))
 	return total / amount, nil
 }
 
@@ -1027,6 +1006,13 @@ func durationSecondsText(duration time.Duration) string {
 	return fmt.Sprintf("%.1f s", seconds)
 }
 
+func clockText(value time.Time) string {
+	if value.IsZero() {
+		return "—"
+	}
+	return value.UTC().Format("15:04")
+}
+
 func (runtime *telegramRuntime) alertsCommand(
 	ctx context.Context,
 	args []string,
@@ -1044,6 +1030,9 @@ func (runtime *telegramRuntime) alertsCommand(
 		}
 		_, _ = runtime.updatePriceAlertSettings(ctx, func(settings *priceAlertSettings) {
 			settings.Enabled = enabled
+			if enabled {
+				settings.MutedUntil = time.Time{}
+			}
 		})
 		return runtime.alertsText(ctx, "Avisos "+statusWord(enabled)+".")
 	case "cooldown":
@@ -1051,13 +1040,13 @@ func (runtime *telegramRuntime) alertsCommand(
 			return "Uso: /alerts cooldown MINUTOS", mainMenu()
 		}
 		minutes, err := strconv.ParseFloat(strings.ReplaceAll(args[1], ",", "."), 64)
-		if err != nil || minutes < 1 || minutes > 7*24*60 {
-			return "❌ El silencio debe estar entre 1 y 10080 minutos.", mainMenu()
+		if err != nil || minutes < 60 || minutes > 7*24*60 {
+			return "❌ La espera debe estar entre 60 y 10080 minutos.", mainMenu()
 		}
 		_, _ = runtime.updatePriceAlertSettings(ctx, func(settings *priceAlertSettings) {
 			settings.Cooldown = time.Duration(minutes * float64(time.Minute))
 		})
-		return runtime.alertsText(ctx, fmt.Sprintf("Silencio actualizado a %s.", durationMinutesText(time.Duration(minutes*float64(time.Minute)))))
+		return runtime.alertsText(ctx, fmt.Sprintf("Espera entre avisos actualizada a %s.", durationMinutesText(time.Duration(minutes*float64(time.Minute)))))
 	case "interval":
 		if len(args) != 2 {
 			return "Uso: /alerts interval SEGUNDOS", mainMenu()
@@ -1072,7 +1061,9 @@ func (runtime *telegramRuntime) alertsCommand(
 		return runtime.alertsText(ctx, fmt.Sprintf("Intervalo actualizado a %s.", durationSecondsText(time.Duration(seconds*float64(time.Second)))))
 	case "reset":
 		_, _ = runtime.updatePriceAlertSettings(ctx, func(settings *priceAlertSettings) {
+			lastAlertAt := settings.LastAlertAt
 			*settings = runtime.configuredPriceAlertDefaults()
+			settings.LastAlertAt = lastAlertAt
 		})
 		return runtime.alertsText(ctx, "Configuración de avisos restablecida.")
 	default:
@@ -1114,8 +1105,14 @@ func (runtime *telegramRuntime) alertsText(
 	fmt.Fprintf(&builder, "Estado: %s\n", state)
 	fmt.Fprintf(&builder, "Umbral: %.1f %%\n", settings.Percent)
 	fmt.Fprintf(&builder, "Revisión: cada %s\n", durationSecondsText(settings.Interval))
-	fmt.Fprintf(&builder, "Silencio tras aviso: %s\n", durationMinutesText(settings.Cooldown))
-	builder.WriteString("\nSe avisa cuando la cacería o una oferta propia se aleja de su propia mediana. Cada aviso permite ajustar a la mediana o escribir la tasa.")
+	fmt.Fprintf(&builder, "Aviso consolidado: máximo 1 cada %s\n", durationMinutesText(settings.Cooldown))
+	if !settings.LastAlertAt.IsZero() {
+		fmt.Fprintf(&builder, "Último aviso: %s\n", clockText(settings.LastAlertAt))
+	}
+	if time.Now().Before(settings.MutedUntil) {
+		fmt.Fprintf(&builder, "Silenciado hasta: %s\n", clockText(settings.MutedUntil))
+	}
+	builder.WriteString("\nSe envía un solo mensaje con los mercados y ofertas que se alejaron de su propia mediana. Los botones incluyen solo los afectados.")
 	if notice != "" {
 		builder.WriteString("\n\n")
 		builder.WriteString(notice)
@@ -1150,15 +1147,24 @@ func (runtime *telegramRuntime) handlePriceAlertSettingsCallback(
 		return runtime.alertsText(ctx, "Avisos "+statusWord(enabled)+".")
 	case "ask":
 		runtime.priceAlertMu.Lock()
-		runtime.ensurePriceAlertStateLocked()
+		if runtime.priceAlertSession == nil {
+			runtime.priceAlertSession = map[string]priceAlertSession{}
+		}
 		runtime.priceAlertSession[chat] = priceAlertSession{
 			Kind: "settings", MessageID: messageID, At: time.Now(),
 		}
 		runtime.priceAlertMu.Unlock()
 		return "✏️ Umbral de aviso\n\nEscribe el porcentaje de desvío (0.1–100). Ejemplo: 3", nil
 	case "check":
-		sent := runtime.checkPriceAlerts(ctx)
-		return runtime.alertsText(ctx, fmt.Sprintf("Revisión completada: %d aviso(s) enviado(s).", sent))
+		sent, affected := runtime.checkPriceAlerts(ctx, true)
+		notice := "Revisión completada: sin desvíos."
+		switch {
+		case sent > 0:
+			notice = fmt.Sprintf("Revisión completada: %d desvío(s), aviso consolidado enviado.", affected)
+		case affected > 0:
+			notice = fmt.Sprintf("Revisión completada: %d desvío(s); no se pudo enviar el aviso.", affected)
+		}
+		return runtime.alertsText(ctx, notice)
 	default:
 		return "❌ Acción de avisos inválida.", mainMenu()
 	}
