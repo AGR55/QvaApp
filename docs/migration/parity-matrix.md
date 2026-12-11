@@ -5,7 +5,7 @@
 > El equivalente machine-readable es [parity/manifest.json](../../parity/manifest.json).
 >
 > - **Esquema:** `qvaapply.parity/v1` (canonicalVersion 1, generator v1)
-> - **Oráculo:** TypeScript @ `02bb5afc04b5eb95f5ac3996ef7634dedf073d02`, `srcHash` `sha256:abfc79b1bf8e7f00819f873f86e6b9b0fd45ea8e0eb85ba2ac1f19fc0986207a`
+> - **Oráculo:** TypeScript @ `02bb5afc04b5eb95f5ac3996ef7634dedf073d02`, `srcHash` `sha256:a73d0b0d5c9b77107f7724f243df28fef3cac83b559cfcba2d53b3001128cffa`
 > - **Baseline verificado:** 718 pass / 0 fail / 0 skipped / 0 todo, 95 archivos (`node --import tsx --test test/*.test.ts`, 2026-11-12)
 > - **Fuentes normativas:** [04-tests.md](analysis/04-tests.md) §2 y §5.2, [verification.md](verification.md) §L0, [target-architecture.md](target-architecture.md) §3.1
 
@@ -333,4 +333,4 @@ Observaciones que no alteran el inventario:
 
 ---
 
-*Generado por `parity/tools/build-manifest.ts` v1 · esquema `qvaapply.parity/v1` · oráculo TypeScript @ 02bb5afc04b5eb95f5ac3996ef7634dedf073d02 · `sha256:abfc79b1bf8e7f00819f873f86e6b9b0fd45ea8e0eb85ba2ac1f19fc0986207a` · baseline 2026-11-12.*
+*Generado por `parity/tools/build-manifest.ts` v1 · esquema `qvaapply.parity/v1` · oráculo TypeScript @ 02bb5afc04b5eb95f5ac3996ef7634dedf073d02 · `sha256:a73d0b0d5c9b77107f7724f243df28fef3cac83b559cfcba2d53b3001128cffa` · baseline 2026-11-12.*

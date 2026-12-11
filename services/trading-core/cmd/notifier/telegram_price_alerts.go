@@ -998,7 +998,7 @@ func finitePositive(value float64) bool {
 func parseRateValue(text string) (float64, error) {
 	value, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(text), ",", "."), 64)
 	if err != nil || !finitePositive(value) {
-		return 0, fmt.Errorf("Tasa inválida.")
+		return 0, fmt.Errorf("tasa inválida")
 	}
 	return value, nil
 }

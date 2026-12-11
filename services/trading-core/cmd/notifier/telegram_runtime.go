@@ -1184,14 +1184,6 @@ func toggleValue(enabled bool) string {
 	return "on"
 }
 
-func averageText(value any) string {
-	number := asFloat(value)
-	if number <= 0 {
-		return "sin observación"
-	}
-	return rateText(number)
-}
-
 // offerStats calcula la mediana y el número de ofertas abiertas por lado. Es
 // la foto actual del mercado; los promedios de QvaPay son de operaciones ya
 // completadas y no describen la presión de compra/venta de ahora.
@@ -1302,14 +1294,6 @@ func medianFloat(values []float64) float64 {
 		return values[middle]
 	}
 	return (values[middle-1] + values[middle]) / 2
-}
-
-func countText(value any) string {
-	number := asFloat(value)
-	if number <= 0 {
-		return "sin"
-	}
-	return strconv.FormatFloat(number, 'f', 0, 64)
 }
 
 func (runtime *telegramRuntime) healthText(ctx context.Context) (string, notifier.InlineKeyboard) {
@@ -1572,7 +1556,7 @@ func normalizeMarketAlias(value string) string {
 func resolveMarketReference(config map[string]any, reference string) (map[string]any, error) {
 	reference = strings.TrimSpace(reference)
 	if reference == "" {
-		return nil, fmt.Errorf("Falta el mercado.")
+		return nil, fmt.Errorf("falta el mercado")
 	}
 	for _, item := range asList(config["markets"]) {
 		market := asMap(item)
@@ -1588,12 +1572,12 @@ func resolveMarketReference(config map[string]any, reference string) (map[string
 			continue
 		}
 		if found != nil {
-			return nil, fmt.Errorf("Nombre de mercado ambiguo: %s. Usa el código.", reference)
+			return nil, fmt.Errorf("nombre de mercado ambiguo: %s; usa el código", reference)
 		}
 		found = market
 	}
 	if found == nil {
-		return nil, fmt.Errorf("Mercado no configurado: %s", reference)
+		return nil, fmt.Errorf("mercado no configurado: %s", reference)
 	}
 	return found, nil
 }

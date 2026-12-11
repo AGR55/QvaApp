@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -47,7 +48,7 @@ func TestAveragesDePollNoBloqueaSiHayCache(t *testing.T) {
 		refreshing: true,
 	}
 	started := time.Now()
-	averages, err := source.Averages(nil)
+	averages, err := source.Averages(context.Background())
 	if err != nil || averages["BANK_CUP"].MedianSell.Cmp(decimal.MustParse("1200")) != 0 {
 		t.Fatalf("averages = %+v err=%v", averages, err)
 	}

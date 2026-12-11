@@ -71,26 +71,6 @@ func newOperationWorker(pool *pgxpool.Pool, logger *slog.Logger) *operationWorke
 	}
 }
 
-// run procesa operaciones hasta que el contexto se cancela.
-func (worker *operationWorker) run(ctx context.Context) {
-	interval := worker.interval
-	if interval <= 0 {
-		interval = defaultOperationInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		worker.tick(ctx)
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 // tick reclama y ejecuta un lote de operaciones reserved.
 func (worker *operationWorker) tick(ctx context.Context) {
 	operations, err := worker.claim(ctx, worker.now())

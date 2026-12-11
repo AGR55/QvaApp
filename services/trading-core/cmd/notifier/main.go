@@ -198,7 +198,7 @@ func run(logger *slog.Logger) error {
 		pool, err = connectPostgresWithRetry(ctx, logger, cfg.DatabaseURL)
 		if err != nil {
 			if !cfg.DryRun {
-				return fmt.Errorf("Postgres no disponible al arrancar el notifier: %w", err)
+				return fmt.Errorf("postgres no disponible al arrancar el notifier: %w", err)
 			}
 			logger.Warn("Postgres push no disponible; usando store en memoria", "error", err)
 			pool = nil

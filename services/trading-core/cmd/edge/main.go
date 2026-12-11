@@ -100,7 +100,7 @@ func run(logger *slog.Logger) error {
 			// Salir permite que Docker reinicie el edge cuando Postgres vuelva.
 			// Arrancar con los pools en nil dejaba /api/config en 503 para
 			// siempre y rompía el bot de Telegram.
-			return fmt.Errorf("Postgres no disponible al arrancar el edge: %w", err)
+			return fmt.Errorf("postgres no disponible al arrancar el edge: %w", err)
 		}
 		defer pool.Close()
 		defer writePool.Close()

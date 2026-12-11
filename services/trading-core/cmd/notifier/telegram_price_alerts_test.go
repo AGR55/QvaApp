@@ -116,12 +116,6 @@ func newPriceAlertTestRuntime(t *testing.T) *priceAlertTestEnv {
 	return env
 }
 
-func (env *priceAlertTestEnv) telegramCount() int {
-	env.mu.Lock()
-	defer env.mu.Unlock()
-	return len(env.telegram)
-}
-
 func TestPriceAlertCheckSendsOneConsolidatedMessage(t *testing.T) {
 	env := newPriceAlertTestRuntime(t)
 	ctx := context.Background()

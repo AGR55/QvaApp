@@ -209,16 +209,6 @@ func (runtime *telegramRuntime) cancelRateSession(chat string) {
 	runtime.rateMu.Unlock()
 }
 
-func (runtime *telegramRuntime) ratePending(chat string) bool {
-	runtime.rateMu.Lock()
-	defer runtime.rateMu.Unlock()
-	if runtime.rates == nil {
-		return false
-	}
-	_, ok := runtime.rates.Current(chat)
-	return ok
-}
-
 func (runtime *telegramRuntime) deliverMenu(
 	ctx context.Context,
 	chat string,
