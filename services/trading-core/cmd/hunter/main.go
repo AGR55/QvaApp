@@ -903,7 +903,7 @@ func (service *service) handleOffer(eventName string, offer qvapay.Offer, sentAt
 		return
 	}
 	decisionStarted := time.Now()
-	decision := hunter.Evaluate(offer, averages[offer.Coin], market, config.PriceGuardPercent)
+	decision := hunter.EvaluateWithGuard(offer, averages[offer.Coin], market, config.Guard)
 	service.applyHuntingRequirements(&decision, offer, time.Now())
 	decision.ReceivedAt = receivedAt
 	decisionElapsed := time.Since(decisionStarted)
@@ -1061,7 +1061,7 @@ func (service *service) poll(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		evaluation := hunter.Evaluate(offer, averages[offer.Coin], market, config.PriceGuardPercent)
+		evaluation := hunter.EvaluateWithGuard(offer, averages[offer.Coin], market, config.Guard)
 		service.applyHuntingRequirements(&evaluation, offer, time.Now())
 		// En polling la cotización se acaba de leer: la antigüedad relevante es
 		// desde esta observación, no el updated_at histórico de la oferta.

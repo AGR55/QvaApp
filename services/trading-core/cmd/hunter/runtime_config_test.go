@@ -5,6 +5,8 @@ import (
 	"math"
 	"testing"
 
+	"github.com/AGR55/QvaApp/services/shared/decimal"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/hunter"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/runtimeconfig"
 )
@@ -33,6 +35,11 @@ func TestHunterConfigFromRuntime(t *testing.T) {
 
 	if got := mapped.PriceGuardPercent.Compact(); got != "12.5" {
 		t.Fatalf("PriceGuardPercent = %q, se esperaba 12.5", got)
+	}
+	wantGuard := hunter.NewGuard(decimal.MustParse("12.5"))
+	if mapped.Guard.Fraction.Cmp(wantGuard.Fraction) != 0 ||
+		mapped.Guard.FloorFactor.Cmp(wantGuard.FloorFactor) != 0 {
+		t.Fatalf("Guard = %+v, se esperaba %+v", mapped.Guard, wantGuard)
 	}
 	if len(mapped.Markets) != 1 {
 		t.Fatalf("mercados = %d, se esperaba 1 (el código vacío se ignora)", len(mapped.Markets))

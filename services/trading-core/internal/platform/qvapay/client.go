@@ -149,12 +149,20 @@ func (u *User) UnmarshalJSON(data []byte) error {
 // Offer es una oferta P2P. User y Peer se conservan como JSON crudo para no
 // imponer un esquema a datos que el cliente solo reenvía o inspecciona.
 type Offer struct {
-	UUID            string                   `json:"uuid"`
-	Type            string                   `json:"type"`
-	Coin            string                   `json:"coin"`
-	Amount          decimal.Value            `json:"amount"`
-	Receive         decimal.Value            `json:"receive"`
-	Rate            decimal.Value            `json:"rate"`
+	UUID    string        `json:"uuid"`
+	Type    string        `json:"type"`
+	Coin    string        `json:"coin"`
+	Amount  decimal.Value `json:"amount"`
+	Receive decimal.Value `json:"receive"`
+	Rate    decimal.Value `json:"rate"`
+	// RateFromAmounts indica que Rate se calculó como receive/amount porque
+	// QvaPay no envió una tasa explícita. El hunter puede reutilizarla sin
+	// volver a dividir; si la tasa vino explícita se conserva el cálculo
+	// efectivo receive/amount para no cambiar decisiones históricas.
+	RateFromAmounts bool `json:"-"`
+	// ObservedAt es updated_at ya parseado a epoch ms. Evita time.Parse en el
+	// camino caliente de evaluación.
+	ObservedAt      int64                    `json:"-"`
 	Status          string                   `json:"status"`
 	AvailableAmount decimal.Value            `json:"available_amount"`
 	ReservedAmount  decimal.Value            `json:"reserved_amount"`
@@ -267,9 +275,11 @@ func (o *Offer) UnmarshalJSON(data []byte) error {
 	}
 	// El detalle de una oferta puede omitir `rate`; la tasa real siempre es
 	// receive/amount y no se debe comparar contra cero al revalidar.
+	rateFromAmounts := false
 	if rate.Sign() == 0 && amount.Sign() > 0 && receive.Sign() > 0 {
 		if computed, calcErr := receive.Div(amount); calcErr == nil {
 			rate = computed
+			rateFromAmounts = true
 		}
 	}
 	available, err := optionalDecimal("available_amount", raw.AvailableAmount)
@@ -303,6 +313,13 @@ func (o *Offer) UnmarshalJSON(data []byte) error {
 	if parsed := explicitBool(raw.OnlyKYC); parsed != nil {
 		onlyKYC = *parsed
 	}
+	updatedAt := scalarString(raw.UpdatedAt)
+	observedAt := int64(0)
+	if updatedAt != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, updatedAt); parseErr == nil {
+			observedAt = parsed.UnixMilli()
+		}
+	}
 
 	*o = Offer{
 		UUID:            scalarString(raw.UUID),
@@ -311,6 +328,8 @@ func (o *Offer) UnmarshalJSON(data []byte) error {
 		Amount:          amount,
 		Receive:         receive,
 		Rate:            rate,
+		RateFromAmounts: rateFromAmounts,
+		ObservedAt:      observedAt,
 		Status:          scalarString(raw.Status),
 		AvailableAmount: available,
 		ReservedAmount:  reserved,
@@ -328,7 +347,7 @@ func (o *Offer) UnmarshalJSON(data []byte) error {
 		Details:         raw.Details,
 		Orders:          raw.Orders,
 		Message:         scalarString(raw.Message),
-		UpdatedAt:       scalarString(raw.UpdatedAt),
+		UpdatedAt:       updatedAt,
 	}
 	return nil
 }

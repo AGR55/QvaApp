@@ -79,6 +79,12 @@ func TestLoadConfig(t *testing.T) {
 	if config.PriceGuardPercent.Format(0) != "12" {
 		t.Fatalf("guard = %s", config.PriceGuardPercent.Format(0))
 	}
+	wantGuard := NewGuard(decimal.MustParse("12"))
+	if config.Guard.Fraction.Cmp(wantGuard.Fraction) != 0 ||
+		config.Guard.FloorFactor.Cmp(wantGuard.FloorFactor) != 0 ||
+		config.Guard.CeilingFactor.Cmp(wantGuard.CeilingFactor) != 0 {
+		t.Fatalf("guard precalculado = %+v", config.Guard)
+	}
 	item := config.Markets["BANK_CUP"]
 	if !item.Active || !item.HuntBuy || item.HuntSell || item.BuyMaxRate.Format(0) != "2000" {
 		t.Fatalf("mercado inesperado: %+v", item)

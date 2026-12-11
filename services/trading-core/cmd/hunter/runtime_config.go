@@ -45,6 +45,7 @@ const (
 // evaluador. Los float64 se convierten a decimal exacto desde su representación
 // canónica, sin aritmética intermedia.
 func hunterConfigFromRuntime(config runtimeconfig.Config) hunter.Config {
+	guardPercent := runtimeDecimal(config.Automation.PriceGuardPercent)
 	markets := make(map[string]hunter.Market, len(config.Markets))
 	for _, market := range config.Markets {
 		code := strings.TrimSpace(market.Code)
@@ -63,7 +64,8 @@ func hunterConfigFromRuntime(config runtimeconfig.Config) hunter.Config {
 		}
 	}
 	return hunter.Config{
-		PriceGuardPercent: runtimeDecimal(config.Automation.PriceGuardPercent),
+		PriceGuardPercent: guardPercent,
+		Guard:             hunter.NewGuard(guardPercent),
 		Markets:           markets,
 	}
 }

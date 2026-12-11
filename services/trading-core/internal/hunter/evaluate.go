@@ -29,6 +29,7 @@ type Market struct {
 // Config es la configuración del hunter.
 type Config struct {
 	PriceGuardPercent decimal.Value
+	Guard             Guard
 	Markets           map[string]Market
 }
 
@@ -52,7 +53,12 @@ type rawConfig struct {
 // LoadConfig lee el JSON generado desde market_config. Si el archivo no
 // existe, devuelve una configuración vacía para que el servicio siga vivo.
 func LoadConfig(path string) (Config, error) {
-	config := Config{PriceGuardPercent: decimal.FromInt(15), Markets: map[string]Market{}}
+	defaultGuard := decimal.FromInt(15)
+	config := Config{
+		PriceGuardPercent: defaultGuard,
+		Guard:             NewGuard(defaultGuard),
+		Markets:           map[string]Market{},
+	}
 	if strings.TrimSpace(path) == "" {
 		return config, nil
 	}
@@ -71,6 +77,7 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if guard, ok := number(raw.PriceGuardPercent); ok && guard.Sign() > 0 {
 		config.PriceGuardPercent = guard
+		config.Guard = NewGuard(guard)
 	}
 	for _, item := range raw.Markets {
 		code := strings.TrimSpace(item.Code)
@@ -121,7 +128,11 @@ type Evaluation struct {
 }
 
 func offerObservedAt(value string) int64 {
-	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(value))
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
 	if err != nil {
 		return 0
 	}
@@ -167,13 +178,44 @@ func (e Evaluation) MarshalJSON() ([]byte, error) {
 	})
 }
 
-// Evaluate clasifica una oferta P2P. decision puede ser auto_buy,
-// manual_sell, blocked o ignored.
+// Guard precalcula los factores del guardián de precio para no repetir
+// divisiones y restas en cada oferta.
+type Guard struct {
+	Percent       decimal.Value
+	Fraction      decimal.Value
+	FloorFactor   decimal.Value
+	CeilingFactor decimal.Value
+}
+
+// NewGuard construye los factores una sola vez por configuración.
+func NewGuard(percent decimal.Value) Guard {
+	fraction, err := percent.Div(decimal.FromInt(100))
+	if err != nil {
+		fraction = decimal.Zero()
+	}
+	one := decimal.FromInt(1)
+	return Guard{
+		Percent:       percent,
+		Fraction:      fraction,
+		FloorFactor:   one.Sub(fraction),
+		CeilingFactor: one.Add(fraction),
+	}
+}
+
+// Evaluate conserva la firma histórica para tests y llamadores puntuales.
+// El servicio hunter usa EvaluateWithGuard con los factores precargados.
 func Evaluate(offer qvapay.Offer, average qvapay.Average, market Market, guard decimal.Value) Evaluation {
+	return EvaluateWithGuard(offer, average, market, NewGuard(guard))
+}
+
+// EvaluateWithGuard clasifica una oferta P2P. decision puede ser auto_buy,
+// manual_sell, blocked o ignored.
+func EvaluateWithGuard(offer qvapay.Offer, average qvapay.Average, market Market, guard Guard) Evaluation {
 	available := offer.AvailableAmount
 	if available.Sign() <= 0 {
 		available = offer.Amount
 	}
+	counterpartyID, counterpartyName := offerCounterpartyIdentity(offer)
 	evaluation := Evaluation{
 		OfferUUID:        offer.UUID,
 		Coin:             offer.Coin,
@@ -187,9 +229,12 @@ func Evaluate(offer qvapay.Offer, average qvapay.Average, market Market, guard d
 		OrderMin:         offer.OrderMin,
 		OrderMax:         offer.OrderMax,
 		OfferType:        offer.Type,
-		CounterpartyID:   offerCounterparty(offer),
-		CounterpartyName: offerCounterpartyName(offer),
-		ObservedAt:       offerObservedAt(offer.UpdatedAt),
+		CounterpartyID:   counterpartyID,
+		CounterpartyName: counterpartyName,
+		ObservedAt:       offer.ObservedAt,
+	}
+	if evaluation.ObservedAt == 0 {
+		evaluation.ObservedAt = offerObservedAt(offer.UpdatedAt)
 	}
 	if offer.Status != "open" || offer.Amount.Sign() <= 0 || offer.Receive.Sign() <= 0 {
 		evaluation.Reason = "Oferta no abierta o importes no positivos"
@@ -203,17 +248,16 @@ func Evaluate(offer qvapay.Offer, average qvapay.Average, market Market, guard d
 		evaluation.Reason = "Oferta pausada o no cumple los requisitos del anunciante"
 		return evaluation
 	}
-	rate, err := offer.Receive.Div(offer.Amount)
-	if err != nil {
-		evaluation.Reason = "No se pudo calcular la tasa"
-		return evaluation
+	rate := offer.Rate
+	if !offer.RateFromAmounts || rate.Sign() <= 0 {
+		var err error
+		rate, err = offer.Receive.Div(offer.Amount)
+		if err != nil {
+			evaluation.Reason = "No se pudo calcular la tasa"
+			return evaluation
+		}
 	}
 	evaluation.Rate = rate
-	guardFraction, err := guard.Div(decimal.FromInt(100))
-	if err != nil {
-		evaluation.Reason = "Guardián de precio inválido"
-		return evaluation
-	}
 	if !market.Active {
 		evaluation.Reason = "Mercado inactivo"
 		return evaluation
@@ -261,10 +305,10 @@ func Evaluate(offer qvapay.Offer, average qvapay.Average, market Market, guard d
 			return evaluation
 		}
 		evaluation.Median = median
-		floor := median.Mul(decimal.FromInt(1).Sub(guardFraction))
+		floor := median.Mul(guard.FloorFactor)
 		if rate.Cmp(floor) < 0 {
 			evaluation.Decision = "blocked"
-			evaluation.Reason = fmt.Sprintf("%s%% por debajo de la mediana de venta (%s)", guard.Compact(), median.Compact())
+			evaluation.Reason = fmt.Sprintf("%s%% por debajo de la mediana de venta (%s)", guard.Percent.Compact(), median.Compact())
 			return evaluation
 		}
 		evaluation.Decision = "auto_buy"
@@ -288,10 +332,10 @@ func Evaluate(offer qvapay.Offer, average qvapay.Average, market Market, guard d
 			return evaluation
 		}
 		evaluation.Median = median
-		ceiling := median.Mul(decimal.FromInt(1).Add(guardFraction))
+		ceiling := median.Mul(guard.CeilingFactor)
 		if rate.Cmp(ceiling) > 0 {
 			evaluation.Decision = "blocked"
-			evaluation.Reason = fmt.Sprintf("%s%% por encima de la mediana de compra (%s)", guard.Compact(), median.Compact())
+			evaluation.Reason = fmt.Sprintf("%s%% por encima de la mediana de compra (%s)", guard.Percent.Compact(), median.Compact())
 			return evaluation
 		}
 		evaluation.Decision = "manual_sell"
@@ -342,20 +386,58 @@ func number(value any) (decimal.Value, bool) {
 	}
 }
 
+type offerParty struct {
+	UUID     string `json:"uuid"`
+	Username string `json:"username"`
+	Name     string `json:"name"`
+}
+
+func parseOfferParty(raw json.RawMessage) (offerParty, bool) {
+	if len(raw) == 0 {
+		return offerParty{}, false
+	}
+	var party offerParty
+	if json.Unmarshal(raw, &party) != nil {
+		return offerParty{}, false
+	}
+	return party, true
+}
+
+func offerPartyName(party offerParty) string {
+	for _, candidate := range []string{party.Username, party.Name} {
+		if name := strings.TrimSpace(candidate); name != "" {
+			return strings.TrimPrefix(name, "@")
+		}
+	}
+	return ""
+}
+
+// offerCounterpartyIdentity extrae UUID y nombre en una sola pasada. Antes
+// Evaluate deserializaba User/Peer dos veces (una por cada helper).
+func offerCounterpartyIdentity(offer qvapay.Offer) (string, string) {
+	var id, name string
+	for _, raw := range []json.RawMessage{offer.User, offer.Peer} {
+		party, ok := parseOfferParty(raw)
+		if !ok {
+			continue
+		}
+		if id == "" {
+			id = strings.TrimSpace(party.UUID)
+		}
+		if name == "" {
+			name = offerPartyName(party)
+		}
+	}
+	return id, name
+}
+
 // offerCounterparty devuelve el creador de la oferta, que es la contraparte de
 // la operación. Si no viene en User, usa Peer.
 func offerCounterpartyName(offer qvapay.Offer) string {
 	for _, raw := range []json.RawMessage{offer.User, offer.Peer} {
-		if len(raw) == 0 {
-			continue
-		}
-		var object map[string]any
-		if json.Unmarshal(raw, &object) != nil {
-			continue
-		}
-		for _, key := range []string{"username", "name"} {
-			if name, ok := object[key].(string); ok && strings.TrimSpace(name) != "" {
-				return strings.TrimPrefix(strings.TrimSpace(name), "@")
+		if party, ok := parseOfferParty(raw); ok {
+			if name := offerPartyName(party); name != "" {
+				return name
 			}
 		}
 	}
@@ -364,15 +446,10 @@ func offerCounterpartyName(offer qvapay.Offer) string {
 
 func offerCounterparty(offer qvapay.Offer) string {
 	for _, raw := range []json.RawMessage{offer.User, offer.Peer} {
-		if len(raw) == 0 {
-			continue
-		}
-		var object map[string]any
-		if json.Unmarshal(raw, &object) != nil {
-			continue
-		}
-		if uuid, ok := object["uuid"].(string); ok && strings.TrimSpace(uuid) != "" {
-			return strings.TrimSpace(uuid)
+		if party, ok := parseOfferParty(raw); ok {
+			if uuid := strings.TrimSpace(party.UUID); uuid != "" {
+				return uuid
+			}
 		}
 	}
 	return ""
