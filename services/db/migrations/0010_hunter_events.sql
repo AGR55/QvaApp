@@ -22,7 +22,5 @@ CREATE TABLE IF NOT EXISTS shadow.hunter_events (
   created_at bigint NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_shadow_hunter_events_due
-  ON shadow.hunter_events (state, available_at);
-CREATE INDEX IF NOT EXISTS idx_shadow_hunter_events_offer
-  ON shadow.hunter_events (offer_uuid, created_at DESC);
+-- due y offer se eliminaron en 0022; due_created cubre el claim y offer no se
+-- usa. No recrear aquí: el runner de producción reevalúa este archivo.

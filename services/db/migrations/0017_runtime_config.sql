@@ -177,8 +177,8 @@ CREATE INDEX IF NOT EXISTS idx_shadow_hunter_events_due_created
 CREATE INDEX IF NOT EXISTS idx_shadow_hunter_candidates_observed
   ON shadow.hunter_candidates (observed_at);
 
-CREATE INDEX IF NOT EXISTS idx_shadow_hunter_polls_polled
-  ON shadow.hunter_polls (polled_at);
+-- idx_shadow_hunter_polls_polled era duplicado de polled_at y se eliminó en
+-- 0022. No recrear aquí: el runner de producción reevalúa este archivo.
 
 -- Histórico de mercado con compra y venta. El TS solo guardaba median_sell;
 -- Go registra ambas medias y medianas para que la gráfica tenga dos series.

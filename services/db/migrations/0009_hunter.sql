@@ -28,7 +28,5 @@ CREATE TABLE IF NOT EXISTS shadow.hunter_candidates (
   PRIMARY KEY (poll_id, offer_uuid)
 );
 
-CREATE INDEX IF NOT EXISTS idx_shadow_hunter_candidates_decision
-  ON shadow.hunter_candidates (decision, observed_at DESC);
-CREATE INDEX IF NOT EXISTS idx_shadow_hunter_candidates_offer
-  ON shadow.hunter_candidates (offer_uuid, observed_at DESC);
+-- Los índices decision/offer se eliminaron en 0022 por no usarse. El runner
+-- de producción reevalúa este archivo en cada deploy; no deben recrearse.
