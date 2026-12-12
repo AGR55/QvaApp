@@ -55,6 +55,7 @@ required_paths=(
   services/db/migrations/0020_fiat_ledger_balance.sql
   services/db/migrations/0021_core_decisions_audit_index.sql
   services/db/migrations/0022_retention_indexes.sql
+  services/db/migrations/0023_autovacuum_tuning.sql
   services/db/audit-invariants.sqlite.sql
   parity/fixtures/replay/2026-11-12
   deploy/f3-hunter-alerts.yml
@@ -180,6 +181,7 @@ for required_member in \
   services/db/migrations/0020_fiat_ledger_balance.sql \
   services/db/migrations/0021_core_decisions_audit_index.sql \
   services/db/migrations/0022_retention_indexes.sql \
+  services/db/migrations/0023_autovacuum_tuning.sql \
   services/db/audit-invariants.sqlite.sql \
   parity/fixtures/replay/2026-11-12/events.ndjson \
   parity/fixtures/replay/2026-11-12/scenarios.json \

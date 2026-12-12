@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,11 +23,24 @@ type fakeDashboardStore struct {
 	err             error
 	offerLimits     []int
 	operationLimits []int
-	summaryCalls    int
+	summaryCalls    atomic.Int64
+	summaryStarted  chan struct{}
+	summaryBlock    chan struct{}
 }
 
 func (store *fakeDashboardStore) Summary(context.Context) (DashboardSummary, error) {
-	store.summaryCalls++
+	block := store.summaryBlock
+	started := store.summaryStarted
+	store.summaryCalls.Add(1)
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		<-block
+	}
 	if store.err != nil {
 		return DashboardSummary{}, store.err
 	}
@@ -198,40 +212,86 @@ func TestDashboardSummaryCache(t *testing.T) {
 	api, store, cookie, now := newDashboardTestAPI(t)
 	api.SummaryTTL = 10 * time.Second
 	ctx := context.Background()
+	current := now
+	api.Now = func() time.Time { return current }
 
 	first, err := api.dashboardSummary(ctx)
-	if err != nil || store.summaryCalls != 1 {
-		t.Fatalf("primera lectura: calls=%d err=%v", store.summaryCalls, err)
+	if err != nil || store.summaryCalls.Load() != 1 {
+		t.Fatalf("primera lectura: calls=%d err=%v", store.summaryCalls.Load(), err)
 	}
 	second, err := api.dashboardSummary(ctx)
-	if err != nil || store.summaryCalls != 1 || first != second {
-		t.Fatalf("caché: calls=%d first=%+v second=%+v err=%v", store.summaryCalls, first, second, err)
+	if err != nil || store.summaryCalls.Load() != 1 || first != second {
+		t.Fatalf("caché: calls=%d first=%+v second=%+v err=%v", store.summaryCalls.Load(), first, second, err)
 	}
 
-	api.Now = func() time.Time { return now.Add(11 * time.Second) }
-	if _, err := api.dashboardSummary(ctx); err != nil || store.summaryCalls != 2 {
-		t.Fatalf("tras TTL: calls=%d err=%v", store.summaryCalls, err)
+	// Al vencer, la petición no espera al count: recibe la copia anterior y el
+	// refresco corre en segundo plano.
+	current = now.Add(11 * time.Second)
+	store.summaryBlock = make(chan struct{})
+	store.summaryStarted = make(chan struct{}, 1)
+	started := time.Now()
+	expired, err := api.dashboardSummary(ctx)
+	if err != nil || expired != first {
+		t.Fatalf("copia vencida: %+v err=%v", expired, err)
+	}
+	if elapsed := time.Since(started); elapsed > 100*time.Millisecond {
+		t.Fatalf("la petición esperó al refresco: %s", elapsed)
+	}
+	select {
+	case <-store.summaryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("no se lanzó el refresco en segundo plano")
+	}
+	close(store.summaryBlock)
+	store.summaryBlock = nil
+	deadline := time.Now().Add(time.Second)
+	for {
+		api.summaryMu.Lock()
+		refreshing := api.summaryRefreshing
+		api.summaryMu.Unlock()
+		if !refreshing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("el refresco no terminó")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if store.summaryCalls.Load() != 2 {
+		t.Fatalf("refresco no ejecutado: calls=%d", store.summaryCalls.Load())
+	}
+	if _, err := api.dashboardSummary(ctx); err != nil || store.summaryCalls.Load() != 2 {
+		t.Fatalf("la copia refrescada debía servir: calls=%d err=%v", store.summaryCalls.Load(), err)
 	}
 
+	// Un error en frío se propaga y no se cachea.
+	api.summaryMu.Lock()
+	api.cachedSummaryValid = false
+	api.summaryMu.Unlock()
 	store.err = errors.New("boom")
-	api.Now = func() time.Time { return now.Add(22 * time.Second) }
+	current = now.Add(30 * time.Second)
 	if _, err := api.dashboardSummary(ctx); err == nil {
 		t.Fatal("se esperaba el error del store")
 	}
-	if store.summaryCalls != 3 {
-		t.Fatalf("el error se cacheó: calls=%d", store.summaryCalls)
+	if store.summaryCalls.Load() != 3 {
+		t.Fatalf("el error se cacheó: calls=%d", store.summaryCalls.Load())
 	}
 
 	// Las dos rutas que leen el summary reutilizan la misma entrada.
-	api.Now = func() time.Time { return now.Add(23 * time.Second) }
 	store.err = nil
+	api.summaryMu.Lock()
+	api.cachedSummary = first
+	api.cachedSummaryAt = current
+	api.cachedSummaryValid = true
+	api.summaryMu.Unlock()
+	calls := store.summaryCalls.Load()
 	dashboard := dashboardDo(api, http.MethodGet, dashboardPath, cookie)
 	balance := dashboardDo(api, http.MethodGet, liveBalancePath, cookie)
 	if dashboard.Code != http.StatusOK || balance.Code != http.StatusOK {
 		t.Fatalf("rutas: dashboard=%d balance=%d", dashboard.Code, balance.Code)
 	}
-	if store.summaryCalls != 4 {
-		t.Fatalf("dashboard+balance debían compartir caché: calls=%d", store.summaryCalls)
+	if store.summaryCalls.Load() != calls {
+		t.Fatalf("dashboard+balance debían compartir caché: calls=%d", store.summaryCalls.Load())
 	}
 }
 

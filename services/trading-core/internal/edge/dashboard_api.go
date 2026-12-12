@@ -117,6 +117,7 @@ type DashboardAPI struct {
 	cachedSummary      DashboardSummary
 	cachedSummaryAt    time.Time
 	cachedSummaryValid bool
+	summaryRefreshing  bool
 }
 
 type dashboardWebSnapshot struct {
@@ -293,8 +294,9 @@ func (api *DashboardAPI) summary(w http.ResponseWriter, ctx context.Context) {
 }
 
 // dashboardSummary cachea los counts que el panel pide en cada refresco. La
-// lectura exacta tarda ~295 ms con 184k decisiones; una ventana de 15 s
-// mantiene el panel fresco sin repetir el trabajo. Un error no se cachea.
+// lectura exacta tarda ~295 ms con 184k decisiones; cuando la copia vence, se
+// devuelve igualmente la anterior y se actualiza en segundo plano para que el
+// panel nunca pague el pico. Un error en frío no se cachea y se propaga.
 func (api *DashboardAPI) dashboardSummary(ctx context.Context) (DashboardSummary, error) {
 	if api == nil || api.Store == nil {
 		return DashboardSummary{}, errors.New("dashboard: store no configurado")
@@ -305,8 +307,12 @@ func (api *DashboardAPI) dashboardSummary(ctx context.Context) (DashboardSummary
 	}
 	now := api.now()
 	api.summaryMu.Lock()
-	if api.cachedSummaryValid && now.Sub(api.cachedSummaryAt) < ttl {
+	if api.cachedSummaryValid {
 		summary := api.cachedSummary
+		if now.Sub(api.cachedSummaryAt) >= ttl && !api.summaryRefreshing {
+			api.summaryRefreshing = true
+			go api.refreshDashboardSummary()
+		}
 		api.summaryMu.Unlock()
 		return summary, nil
 	}
@@ -318,10 +324,27 @@ func (api *DashboardAPI) dashboardSummary(ctx context.Context) (DashboardSummary
 	}
 	api.summaryMu.Lock()
 	api.cachedSummary = summary
-	api.cachedSummaryAt = now
+	api.cachedSummaryAt = api.now()
 	api.cachedSummaryValid = true
 	api.summaryMu.Unlock()
 	return summary, nil
+}
+
+// refreshDashboardSummary actualiza la copia sin bloquear la petición que la
+// leyó. Un fallo conserva la copia anterior y libera el flag para reintentar.
+func (api *DashboardAPI) refreshDashboardSummary() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	summary, err := api.Store.Summary(ctx)
+	api.summaryMu.Lock()
+	defer api.summaryMu.Unlock()
+	api.summaryRefreshing = false
+	if err != nil {
+		return
+	}
+	api.cachedSummary = summary
+	api.cachedSummaryAt = api.now()
+	api.cachedSummaryValid = true
 }
 
 // webSnapshot amplía el resumen mínimo con la forma que consume el panel web
