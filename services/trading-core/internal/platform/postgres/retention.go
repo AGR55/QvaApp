@@ -68,6 +68,52 @@ func (repository *RetentionRepository) DeleteProcessedHunterEvents(
 	}
 }
 
+const secondsEpochCeiling = 100_000_000_000
+
+// NormalizeHunterEventCreatedAt convierte a milisegundos las filas históricas
+// que se insertaron en segundos. Procesa como máximo maxBatches lotes de
+// batchSize filas para repartir la carga; maxBatches <= 0 significa todos.
+func (repository *RetentionRepository) NormalizeHunterEventCreatedAt(
+	ctx context.Context,
+	batchSize, maxBatches int,
+) (int64, error) {
+	if err := repository.ready(); err != nil {
+		return 0, err
+	}
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	var total int64
+	for batch := 0; maxBatches <= 0 || batch < maxBatches; batch++ {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		tag, err := repository.pool.Exec(ctx, `
+			WITH old AS (
+				SELECT event_id
+				FROM shadow.hunter_events
+				WHERE created_at > 0 AND created_at < $2
+				ORDER BY created_at
+				LIMIT $1
+				FOR UPDATE SKIP LOCKED
+			)
+			UPDATE shadow.hunter_events AS events
+			SET created_at = events.created_at * 1000
+			FROM old
+			WHERE events.event_id = old.event_id`,
+			batchSize, secondsEpochCeiling)
+		if err != nil {
+			return total, err
+		}
+		updated := tag.RowsAffected()
+		total += updated
+		if updated < int64(batchSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
 // DeleteHunterCandidatesBefore elimina candidatos anteriores a cutoffSeconds.
 func (repository *RetentionRepository) DeleteHunterCandidatesBefore(
 	ctx context.Context,

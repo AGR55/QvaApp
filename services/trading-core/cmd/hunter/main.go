@@ -1238,6 +1238,15 @@ func (service *service) replaySpool(ctx context.Context) {
 
 // candidateEventID deriva un idempotente estable para el candidato. Incluye el
 // minuto de observación para reevaluar sin duplicar cada sondeo.
+// hunterEventCreatedAt normaliza el created_at de hunter_events a milisegundos.
+// El poll trabaja en segundos; el camino directo ya inserta milisegundos.
+func hunterEventCreatedAt(polledAtSeconds int64) int64 {
+	if polledAtSeconds <= 0 {
+		return 0
+	}
+	return polledAtSeconds * 1000
+}
+
 func candidateEventID(evaluation hunter.Evaluation, polledAt int64) string {
 	fingerprint := strings.Join([]string{
 		evaluation.OfferUUID, evaluation.Decision, evaluation.Rate.Format(8),
@@ -1427,7 +1436,7 @@ func (service *service) persistBatch(ctx context.Context, results []*pollResult)
 				  AND EXCLUDED.payload_json::jsonb->>'source' IN ('stream', 'webhook')`,
 				eventID, evaluation.OfferUUID, evaluation.Coin, evaluation.Side,
 				evaluation.Decision, evaluation.Rate.Format(8), string(payload),
-				time.Now().UnixMilli(), result.PolledAt,
+				time.Now().UnixMilli(), hunterEventCreatedAt(result.PolledAt),
 			)
 		}
 	}
@@ -1470,7 +1479,9 @@ const (
 // retentionLoop mantiene acotadas las tablas históricas. Corre aparte del
 // batchLoop para que un DELETE grande no retrase la persistencia SSE.
 func (service *service) retentionLoop(ctx context.Context) {
-	go service.runRetention(ctx)
+	// Las borradas pueden correr al arrancar; la normalización de timestamps
+	// espera al primer tick para no competir con los polls iniciales.
+	go service.runRetention(ctx, false)
 	ticker := time.NewTicker(retentionInterval)
 	defer ticker.Stop()
 	for {
@@ -1478,12 +1489,12 @@ func (service *service) retentionLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			service.runRetention(ctx)
+			service.runRetention(ctx, true)
 		}
 	}
 }
 
-func (service *service) runRetention(ctx context.Context) {
+func (service *service) runRetention(ctx context.Context, normalizeTimestamps bool) {
 	if service.retention == nil {
 		return
 	}
@@ -1511,6 +1522,16 @@ func (service *service) runRetention(ctx context.Context) {
 		service.logger.Warn("retención de hunter_polls falló", "error", err)
 	} else if deleted > 0 {
 		service.logger.Info("hunter_polls antiguos eliminados", "rows", deleted)
+	}
+	if !normalizeTimestamps {
+		return
+	}
+	if normalized, err := service.retention.NormalizeHunterEventCreatedAt(
+		retentionCtx, retentionBatchSize, 10,
+	); err != nil {
+		service.logger.Warn("normalización de timestamps de hunter_events falló", "error", err)
+	} else if normalized > 0 {
+		service.logger.Info("timestamps de hunter_events normalizados", "rows", normalized)
 	}
 }
 

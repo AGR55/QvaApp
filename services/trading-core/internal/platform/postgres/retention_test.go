@@ -245,6 +245,61 @@ func TestRetentionDeletesDeliveredFeedEventsKeepsPending(t *testing.T) {
 	assertFeedEvent(newDelivered, 1)
 }
 
+func TestRetentionNormalizesHunterEventCreatedAt(t *testing.T) {
+	pool := retentionPool(t)
+	ctx := context.Background()
+	prefix := retentionPrefix()
+	retentionCleanup(t, pool, prefix)
+	// La base de test es desechable: quitamos cualquier fila en segundos que
+	// hayan dejado otros tests para que el lote sea determinista.
+	if _, err := pool.Exec(ctx, `
+		DELETE FROM shadow.hunter_events
+		WHERE created_at > 0 AND created_at < 100000000000`); err != nil {
+		t.Fatal(err)
+	}
+	seconds1 := prefix + "-seconds-1"
+	seconds2 := prefix + "-seconds-2"
+	millis := prefix + "-millis"
+	insertHunterEvent(t, pool, seconds1, "processed", 1_700_000_000)
+	insertHunterEvent(t, pool, seconds2, "processed", 1_700_000_001)
+	insertHunterEvent(t, pool, millis, "processed", 1_700_000_000_000)
+
+	repository := postgres.NewRetentionRepository(pool)
+	normalized, err := repository.NormalizeHunterEventCreatedAt(ctx, 1, 1)
+	if err != nil || normalized != 1 {
+		t.Fatalf("primer lote = %d, err=%v", normalized, err)
+	}
+	if got := eventCreatedAt(t, pool, seconds1); got != 1_700_000_000_000 {
+		t.Fatalf("seconds1 = %d", got)
+	}
+	if got := eventCreatedAt(t, pool, seconds2); got != 1_700_000_001 {
+		t.Fatalf("seconds2 no debía normalizarse aún: %d", got)
+	}
+	if got := eventCreatedAt(t, pool, millis); got != 1_700_000_000_000 {
+		t.Fatalf("millis cambió: %d", got)
+	}
+
+	if normalized, err := repository.NormalizeHunterEventCreatedAt(ctx, 1, 1); err != nil || normalized != 1 {
+		t.Fatalf("segundo lote = %d, err=%v", normalized, err)
+	}
+	if got := eventCreatedAt(t, pool, seconds2); got != 1_700_000_001_000 {
+		t.Fatalf("seconds2 = %d", got)
+	}
+	if normalized, err := repository.NormalizeHunterEventCreatedAt(ctx, 1, 1); err != nil || normalized != 0 {
+		t.Fatalf("tercer lote = %d, err=%v", normalized, err)
+	}
+}
+
+func eventCreatedAt(t *testing.T, pool *pgxpool.Pool, eventID string) int64 {
+	t.Helper()
+	var value int64
+	if err := pool.QueryRow(context.Background(),
+		`SELECT created_at FROM shadow.hunter_events WHERE event_id = $1`, eventID).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
 // TestRetentionIndexes fija el contrato de la migración 0022: se eliminan los
 // índices muertos/duplicados y quedan los que sostienen el claim y la retención.
 func TestRetentionIndexes(t *testing.T) {
@@ -264,6 +319,7 @@ func TestRetentionIndexes(t *testing.T) {
 		"idx_shadow_hunter_candidates_observed",
 		"idx_shadow_hunter_events_due_created",
 		"idx_shadow_hunter_events_processed",
+		"idx_shadow_hunter_events_seconds_created",
 		"idx_shadow_hunter_polls_polled_at",
 		"idx_shadow_qvapay_feed_events_received",
 	} {

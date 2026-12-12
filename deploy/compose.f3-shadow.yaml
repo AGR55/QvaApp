@@ -270,6 +270,8 @@ services:
       - /migrations/0022_retention_indexes.sql
       - -f
       - /migrations/0023_autovacuum_tuning.sql
+      - -f
+      - /migrations/0024_hunter_created_at_index.sql
     networks:
       - shadow
     read_only: true
