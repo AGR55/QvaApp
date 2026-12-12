@@ -381,6 +381,38 @@ func TestWatcherMarcaCanceladaSiLaOfertaYaNoExiste(t *testing.T) {
 	}
 }
 
+func TestWatcherReintentaSolicitudAunqueElCursorHayaAvanzado(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offer = qvapay.Offer{Status: "revision", User: json.RawMessage(`{"uuid":"peer"}`)}
+	operation := fixture.operation("applied")
+	messageAt := fixture.now.Add(-time.Minute).UnixMilli()
+	fixture.chat.messages = []qvapay.ChatMessage{{
+		ID: "m-1", PeerID: "peer", CreatedAt: messageAt, Message: "cancelar",
+	}}
+	fixture.states.states[operation.UUID] = &postgres.OperationChatState{
+		OperationUUID: operation.UUID, LastMessageAt: messageAt + 1,
+		CancelReplyAt: fixture.now.UnixMilli(),
+	}
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("revisión no debe cancelar: calls=%d", fixture.mutations.calls)
+	}
+	if got := fixture.chat.count(chatCancelRefused); got != 0 {
+		t.Fatalf("no debe repetir el rechazo: %d", got)
+	}
+
+	fixture.reader.offer.Status = "processing"
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 1 {
+		t.Fatalf("debe reintentar con el cursor avanzado: calls=%d", fixture.mutations.calls)
+	}
+}
+
 func TestWatcherStartNoticeIsSentOnce(t *testing.T) {
 	fixture := newChatWatcherFixture(t)
 	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}

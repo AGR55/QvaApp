@@ -316,7 +316,14 @@ func (watcher *operationChatWatcher) watchOperation(
 	}
 
 	if watcher.autoCancel && operation.OfferType == "sell" && offerErr == nil {
-		for _, message := range newChatMessages(messages, state.LastMessageAt) {
+		pending := newChatMessages(messages, state.LastMessageAt)
+		if state.CancelReplyAt != 0 && state.CancelConfirmedAt == 0 {
+			// Un rechazo anterior no debe ocultar la solicitud para siempre:
+			// si QvaPay pasa a processing, se reintenta aunque el cursor ya
+			// hubiera avanzado en un despliegue previo.
+			pending = messages
+		}
+		for _, message := range pending {
 			if message.IsModerator || counterparty == "" || message.PeerID != counterparty {
 				continue
 			}
