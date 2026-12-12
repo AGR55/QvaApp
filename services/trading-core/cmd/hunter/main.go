@@ -50,6 +50,8 @@ const (
 	// por QvaPay: usa la última copia hasta este límite.
 	averagesRefreshAfter = 4 * time.Minute
 	averagesMaxStale     = 15 * time.Minute
+	// Un fallo persistente de promedios no debe inundar el log en cada poll.
+	averagesWarningEvery = 5 * time.Minute
 	// pollTimeout acota cada ciclo completo: ofertas y promedios.
 	pollTimeout = 30 * time.Second
 )
@@ -105,6 +107,7 @@ type qvapaySource struct {
 	averages         map[string]qvapay.Average
 	averagesAt       time.Time
 	refreshing       bool
+	onAveragesError  func(error)
 	ownUUID          string
 	eligibilityMu    sync.Mutex
 	eligibilityState *hunting.State
@@ -129,7 +132,13 @@ func (source *qvapaySource) Fetch(ctx context.Context) ([]qvapay.Offer, map[stri
 	offers = source.withoutOwnOffers(ctx, offers)
 	averages, err := source.Averages(ctx)
 	if err != nil {
-		return nil, nil, err
+		// El listado ya se pagó contra la cuota de QvaPay. Sin medianas,
+		// EvaluateWithGuard bloquea las decisiones con un motivo explícito;
+		// descartar las ofertas perdería la lectura completa.
+		if source.onAveragesError != nil {
+			source.onAveragesError(err)
+		}
+		return offers, nil, nil
 	}
 	return offers, averages, nil
 }
@@ -489,6 +498,10 @@ func run(logger *slog.Logger) error {
 	service.pollInterval.Store(int64(cfg.PollMS))
 	service.source = &qvapaySource{
 		client: client, readers: service.readerClients, targets: service.offerTargets,
+		onAveragesError: func(err error) {
+			service.pollAveragesMissing.Add(1)
+			service.warnPollAveragesMissing(logger, err)
+		},
 	}
 	if err := service.loadConfig(); err != nil {
 		logger.Warn("configuración hunter no disponible; el servicio seguirá sin mercados", "error", err)
@@ -622,9 +635,14 @@ type service struct {
 	events      atomic.Uint64
 	lastLatency atomic.Int64
 	lastPollAt  atomic.Int64
-	streamLag   latencyHistogram
-	pollLatency latencyHistogram
-	webhookLag  latencyHistogram
+	// pollAveragesMissing cuenta polls que continuaron sin medianas. No es un
+	// error de lectura: las ofertas se evalúan y quedan bloqueadas si falta la
+	// mediana del lado correspondiente.
+	pollAveragesMissing atomic.Uint64
+	pollAveragesWarnAt  atomic.Int64
+	streamLag           latencyHistogram
+	pollLatency         latencyHistogram
+	webhookLag          latencyHistogram
 
 	streamConnected           atomic.Bool
 	streamRaw                 atomic.Uint64
@@ -1089,6 +1107,18 @@ func (service *service) poll(ctx context.Context) {
 		service.logger.Warn("persistir poll hunter falló", "error", err)
 	}
 	service.record(result)
+}
+
+func (service *service) warnPollAveragesMissing(logger *slog.Logger, err error) {
+	now := time.Now().Unix()
+	last := service.pollAveragesWarnAt.Load()
+	if now-last < int64(averagesWarningEvery/time.Second) {
+		return
+	}
+	if !service.pollAveragesWarnAt.CompareAndSwap(last, now) {
+		return
+	}
+	logger.Warn("promedios P2P no disponibles; las ofertas se evalúan y quedan bloqueadas sin mediana", "error", err)
 }
 
 func (service *service) record(result *pollResult) {
@@ -1608,6 +1638,7 @@ func (service *service) metrics(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	fmt.Fprintf(w, "# HELP hunter_polls_total Polls QvaPay ejecutados.\n# TYPE hunter_polls_total counter\nhunter_polls_total %d\n", service.polls.Load())
 	fmt.Fprintf(w, "# HELP hunter_errors_total Errores de poll o persistencia.\n# TYPE hunter_errors_total counter\nhunter_errors_total %d\n", service.errors.Load())
+	fmt.Fprintf(w, "# HELP hunter_poll_averages_missing_total Polls que continuaron sin promedios; las ofertas se evaluaron bloqueadas.\n# TYPE hunter_poll_averages_missing_total counter\nhunter_poll_averages_missing_total %d\n", service.pollAveragesMissing.Load())
 	fmt.Fprintf(w, "# HELP hunter_offers_total Ofertas leídas.\n# TYPE hunter_offers_total counter\nhunter_offers_total %d\n", service.offers.Load())
 	fmt.Fprintf(w, "# HELP hunter_candidates_total Candidatos auto_buy/manual_sell.\n# TYPE hunter_candidates_total counter\nhunter_candidates_total %d\n", service.candidates.Load())
 	fmt.Fprintf(w, "# HELP hunter_events_total Eventos candidate encolados para core.\n# TYPE hunter_events_total counter\nhunter_events_total %d\n", service.events.Load())
