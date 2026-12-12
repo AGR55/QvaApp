@@ -220,6 +220,33 @@ func (watcher *operationChatWatcher) watchOperation(
 		status = remoteOfferStatus(offer, order)
 	}
 
+	remoteClosed := false
+	if offerErr != nil {
+		var apiErr *qvapay.APIError
+		remoteClosed = errors.As(offerErr, &apiErr) && apiErr.Status == http.StatusNotFound
+	} else if status == "cancelled" || status == "canceled" || status == "open" {
+		remoteClosed = true
+	}
+	if remoteClosed && operation.OfferType == "sell" &&
+		(operation.State == "applied" || operation.State == "acknowledged") {
+		if watcher.localOps != nil {
+			_ = watcher.localOps.SetState(ctx, operation.UUID, "cancelled", nowMS)
+		}
+		if watcher.exclusions != nil {
+			_ = watcher.exclusions.ExcludeOffer(ctx, operation.UUID, "chat_remote_cancelled", nowMS)
+		}
+		_ = watcher.states.ConfirmChatCancel(ctx, operation.UUID, nowMS)
+		if state.CancelReplyAt == 0 {
+			if _, err := watcher.chat.Chat(ctx, operation.UUID, order); err == nil {
+				if err := watcher.send(ctx, operation, order, chatRemoteCancelled); err == nil {
+					_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
+				}
+			}
+		}
+		watcher.record(ctx, "chat_remote_cancelled", operation.UUID, status, "QvaPay ya no mantiene la operación activa")
+		return nil
+	}
+
 	if offerErr == nil && len(offer.Orders) > 0 && order == "" {
 		// Oferta flexible sin orden resuelta: el chat y la cancelación deben
 		// apuntar a la orden hija, nunca al padre completo.
@@ -241,29 +268,6 @@ func (watcher *operationChatWatcher) watchOperation(
 
 	completed := operation.State == "completed" || status == "completed"
 	paid := operation.State == "paid" || status == "paid" || completed
-
-	// Si QvaPay ya cerró o reabrió la oferta, la operación dejó de estar
-	// activa. Se refleja localmente sin repetir la mutación remota.
-	if operation.OfferType == "sell" &&
-		(status == "cancelled" || status == "canceled" || status == "open") &&
-		(operation.State == "applied" || operation.State == "acknowledged") {
-		if watcher.localOps != nil {
-			_ = watcher.localOps.SetState(ctx, operation.UUID, "cancelled", nowMS)
-		}
-		if watcher.exclusions != nil {
-			_ = watcher.exclusions.ExcludeOffer(ctx, operation.UUID, "chat_remote_cancelled", nowMS)
-		}
-		_ = watcher.states.ConfirmChatCancel(ctx, operation.UUID, nowMS)
-		if state.CancelReplyAt == 0 {
-			if err := watcher.send(ctx, operation, order, chatRemoteCancelled); err != nil {
-				return nil
-			}
-			_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
-		}
-		watcher.record(ctx, "chat_remote_cancelled", operation.UUID, status, "QvaPay ya no mantiene la operación activa")
-		watcher.advance(ctx, operation.UUID, messages, nowMS)
-		return nil
-	}
 
 	if state.StartNoticeAt == 0 &&
 		(operation.State == "applied" || operation.State == "acknowledged") {
@@ -331,7 +335,9 @@ func (watcher *operationChatWatcher) watchOperation(
 					_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
 					watcher.record(ctx, "chat_cancel_refused", operation.UUID, message.Message, "paid_or_not_processing")
 				}
-				break
+				// No se avanza el cursor: si QvaPay pasa a processing, se
+				// reintenta la cancelación sin volver a avisar.
+				return nil
 			}
 			if operation.State != "applied" && operation.State != "acknowledged" {
 				break

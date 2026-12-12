@@ -328,6 +328,59 @@ func TestWatcherReflejaCancelacionRemota(t *testing.T) {
 	}
 }
 
+func TestWatcherReintentaCancelacionCuandoQvaPayPasaAProcessing(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offer = qvapay.Offer{Status: "revision", User: json.RawMessage(`{"uuid":"peer"}`)}
+	operation := fixture.operation("applied")
+	fixture.chat.messages = []qvapay.ChatMessage{{
+		ID: "m-1", PeerID: "peer", CreatedAt: fixture.now.Add(-time.Minute).UnixMilli(),
+		Message: "cancelar",
+	}}
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("revisión no debe cancelar: calls=%d", fixture.mutations.calls)
+	}
+	if got := fixture.chat.count(chatCancelRefused); got != 1 {
+		t.Fatalf("rechazo = %d, quiero 1", got)
+	}
+
+	fixture.reader.offer.Status = "processing"
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 1 {
+		t.Fatalf("debe reintentar al pasar a processing: calls=%d", fixture.mutations.calls)
+	}
+	if got := fixture.chat.count(chatCancelRefused); got != 1 {
+		t.Fatalf("no debe repetir el rechazo: %d", got)
+	}
+}
+
+func TestWatcherMarcaCanceladaSiLaOfertaYaNoExiste(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offerErr = &qvapay.APIError{Status: 404}
+	operation := fixture.operation("applied")
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("no debe mutar una oferta inexistente: calls=%d", fixture.mutations.calls)
+	}
+	if fixture.localOps.state != "cancelled" {
+		t.Fatalf("estado local = %q, quiero cancelled", fixture.localOps.state)
+	}
+	if fixture.exclusions.calls != 1 {
+		t.Fatalf("exclusiones = %d, quiero 1", fixture.exclusions.calls)
+	}
+	if got := fixture.chat.count(chatRemoteCancelled); got != 1 {
+		t.Fatalf("aviso de cierre = %d, quiero 1", got)
+	}
+}
+
 func TestWatcherStartNoticeIsSentOnce(t *testing.T) {
 	fixture := newChatWatcherFixture(t)
 	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}
