@@ -20,6 +20,18 @@ name: qvaapply-f3-shadow
 services:
   postgres:
     image: postgres:16
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_temp_files=1024
     container_name: qvaapply-f3-shadow-postgres
     restart: unless-stopped
     environment:
@@ -272,6 +284,8 @@ services:
       - /migrations/0023_autovacuum_tuning.sql
       - -f
       - /migrations/0024_hunter_created_at_index.sql
+      - -f
+      - /migrations/0025_pg_stat_statements.sql
     networks:
       - shadow
     read_only: true
