@@ -27,17 +27,19 @@ type LiveReader interface {
 // LiveDashboard cachea lecturas QvaPay para que el panel no golpee la API en
 // cada petición. Si una sección falla, conserva el resto y no tumba el panel.
 type LiveDashboard struct {
-	Reader       LiveReader
-	Pool         *pgxpool.Pool
-	Observations MarketObservationStore
-	Logger       *slog.Logger
-	TTL          time.Duration
-	Now          func() time.Time
+	Reader         LiveReader
+	Pool           *pgxpool.Pool
+	Observations   MarketObservationStore
+	Logger         *slog.Logger
+	TTL            time.Duration
+	RefreshTimeout time.Duration
+	Now            func() time.Time
 
-	mu     sync.Mutex
-	cached liveDashboardSnapshot
-	at     time.Time
-	loaded bool
+	mu         sync.Mutex
+	cached     liveDashboardSnapshot
+	at         time.Time
+	loaded     bool
+	refreshing bool
 
 	recordMu sync.Mutex
 	recordAt time.Time
@@ -65,32 +67,59 @@ func (live *LiveDashboard) Snapshot(ctx context.Context) liveDashboardSnapshot {
 		ttl = 15 * time.Second
 	}
 	live.mu.Lock()
-	if live.loaded && now.Sub(live.at) < ttl {
+	if live.loaded {
 		snapshot := live.cached
+		if now.Sub(live.at) >= ttl && !live.refreshing {
+			live.refreshing = true
+			go live.refresh()
+		}
 		live.mu.Unlock()
 		return snapshot
 	}
 	live.mu.Unlock()
 
-	snapshot := live.fetch(ctx, now)
+	snapshot, _ := live.fetch(ctx, now)
 	live.mu.Lock()
 	live.cached, live.at, live.loaded = snapshot, now, true
 	live.mu.Unlock()
 	return snapshot
 }
 
-func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboardSnapshot {
+// refresh actualiza la copia sin bloquear la petición que la leyó. Si QvaPay
+// no devuelve ninguna sección, conserva la copia anterior.
+func (live *LiveDashboard) refresh() {
+	timeout := live.RefreshTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	now := live.now()
+	snapshot, ok := live.fetch(ctx, now)
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	live.refreshing = false
+	if !ok {
+		return
+	}
+	live.cached, live.at, live.loaded = snapshot, now, true
+}
+
+func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) (liveDashboardSnapshot, bool) {
 	snapshot := liveDashboardSnapshot{
 		Market:    map[string]map[string]any{},
 		Averages:  map[string]any{},
 		UpdatedAt: now.UnixMilli(),
 		Live:      true,
 	}
+	complete := true
 	if user, err := live.Reader.User(ctx); err == nil {
 		snapshot.Balance = decimalFloat(user.Balance)
 		if snapshot.Balance == 0 {
 			snapshot.Balance = decimalFloat(user.Available)
 		}
+	} else {
+		complete = false
 	}
 	if offers, err := live.Reader.Offers(ctx, url.Values{
 		"my": {"true"}, "status": {"open"}, "page": {"1"}, "take": {"100"},
@@ -99,16 +128,20 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 		for _, offer := range offers {
 			snapshot.OwnOffers = append(snapshot.OwnOffers, liveOfferMap(offer, snapshot.UpdatedAt))
 		}
+	} else {
+		complete = false
 	}
 	operations := map[string]map[string]any{}
 	if page, err := live.Reader.Transactions(ctx, 1, 20); err == nil {
 		snapshot.Transactions = make([]map[string]any, 0, len(page.Transactions))
 		for _, tx := range page.Transactions {
 			snapshot.Transactions = append(snapshot.Transactions, liveTransactionMap(tx))
-			if operation, ok := liveP2POperation(tx); ok {
+			if operation, operationOK := liveP2POperation(tx); operationOK {
 				operations[operation["uuid"].(string)] = operation
 			}
 		}
+	} else {
+		complete = false
 	}
 	if offers, err := live.Reader.Offers(ctx, url.Values{
 		"status": {"open"}, "page": {"1"}, "take": {"200"},
@@ -118,8 +151,8 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 			if coin == "" {
 				continue
 			}
-			entry, ok := snapshot.Market[coin]
-			if !ok {
+			entry, exists := snapshot.Market[coin]
+			if !exists {
 				entry = map[string]any{"offers": []any{}, "total": 0}
 			}
 			items, _ := entry["offers"].([]any)
@@ -128,6 +161,8 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 			entry["total"] = len(items)
 			snapshot.Market[coin] = entry
 		}
+	} else {
+		complete = false
 	}
 	snapshot.Operations = make([]map[string]any, 0, len(operations))
 	for _, operation := range operations {
@@ -165,6 +200,8 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 				"updated_at":   average.UpdatedAt,
 			}
 		}
+	} else {
+		complete = false
 	}
 	if len(averages) > 0 {
 		live.recordMarketObservations(ctx, now, averages, snapshot.Market)
@@ -207,6 +244,8 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 				})
 			}
 			rows.Close()
+		} else {
+			complete = false
 		}
 		if _, err := live.Pool.Exec(ctx, `
 			INSERT INTO shadow.live_dashboard_history(created_at, qusd_balance, open_offers, active_operations)
@@ -217,7 +256,9 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 				SELECT created_at, qusd_balance, open_offers, active_operations
 				FROM shadow.live_dashboard_history
 				WHERE created_at >= $1 ORDER BY created_at DESC LIMIT 500`, snapshot.UpdatedAt-7*86_400_000)
-			if err == nil {
+			if err != nil {
+				complete = false
+			} else {
 				for historyRows.Next() {
 					var created int64
 					var balance float64
@@ -232,9 +273,11 @@ func (live *LiveDashboard) fetch(ctx context.Context, now time.Time) liveDashboa
 				}
 				historyRows.Close()
 			}
+		} else {
+			complete = false
 		}
 	}
-	return snapshot
+	return snapshot, complete
 }
 
 func (live *LiveDashboard) now() time.Time {

@@ -472,6 +472,9 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	service.streamLag = newLatencyHistogram()
+	service.pollLatency = newLatencyHistogram()
+	service.webhookLag = newLatencyHistogram()
 	if cfg.CoreIngestURL != "" && cfg.CoreIngestEnabled {
 		service.fastEnabled = true
 		service.fastQueue = make(chan *pollResult, 512)
@@ -619,6 +622,9 @@ type service struct {
 	events      atomic.Uint64
 	lastLatency atomic.Int64
 	lastPollAt  atomic.Int64
+	streamLag   latencyHistogram
+	pollLatency latencyHistogram
+	webhookLag  latencyHistogram
 
 	streamConnected           atomic.Bool
 	streamRaw                 atomic.Uint64
@@ -1088,6 +1094,14 @@ func (service *service) poll(ctx context.Context) {
 func (service *service) record(result *pollResult) {
 	service.lastLatency.Store(result.LatencyMS)
 	service.lastPollAt.Store(result.PolledAt)
+	switch result.Source {
+	case "poll":
+		service.pollLatency.Observe(result.LatencyMS)
+	case "stream":
+		service.streamLag.Observe(result.LatencyMS)
+	case "webhook":
+		service.webhookLag.Observe(result.LatencyMS)
+	}
 	service.mu.Lock()
 	service.lastPoll = result
 	service.mu.Unlock()
@@ -1612,6 +1626,9 @@ func (service *service) metrics(w http.ResponseWriter) {
 	fmt.Fprintf(w, "# HELP hunter_runtime_config_version Versión de configuración aplicada.\n# TYPE hunter_runtime_config_version gauge\nhunter_runtime_config_version %d\n", service.configVersion.Load())
 	fmt.Fprintf(w, "# HELP hunter_runtime_paused Automatización pausada por el panel (1/0).\n# TYPE hunter_runtime_paused gauge\nhunter_runtime_paused %d\n", boolInt(service.paused.Load()))
 	fmt.Fprintf(w, "# HELP hunter_poll_interval_ms Intervalo de polling efectivo.\n# TYPE hunter_poll_interval_ms gauge\nhunter_poll_interval_ms %d\n", service.pollInterval.Load())
+	writeLatencyHistogram(w, "hunter_stream_lag_ms", "Delivery lag de eventos SSE desde sent_at (ms).", &service.streamLag)
+	writeLatencyHistogram(w, "hunter_poll_latency_ms", "Latencia del poll a QvaPay, sin lag de feed (ms).", &service.pollLatency)
+	writeLatencyHistogram(w, "hunter_webhook_lag_ms", "Delivery lag de eventos webhook desde sent_at (ms).", &service.webhookLag)
 }
 
 func (service *service) latest(w http.ResponseWriter) {
