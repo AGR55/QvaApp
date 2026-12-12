@@ -83,7 +83,7 @@ type autoTrader struct {
 	now      func() time.Time
 	// onApplied se invoca solo cuando esta ejecución acaba de aplicar y
 	// confirmar la operación. No se llama en reintentos idempotentes.
-	onApplied func(ctx context.Context, operationID, offerUUID, orderUUID string)
+	onApplied func(ctx context.Context, operationID, offerUUID, orderUUID, offerType string)
 }
 
 func (trader *autoTrader) Execute(
@@ -92,6 +92,7 @@ func (trader *autoTrader) Execute(
 	operationID, offerUUID string,
 	amount decimal.Value,
 	flexible bool,
+	offerType string,
 ) (core.OperationState, error) {
 	if trader == nil {
 		return "", errors.New("autotrader no configurado")
@@ -180,7 +181,7 @@ func (trader *autoTrader) Execute(
 			"operation_id", operationID, "offer_uuid", offerUUID, "order_uuid", orderUUID)
 	}
 	if trader.onApplied != nil {
-		trader.onApplied(ctx, operationID, offerUUID, orderUUID)
+		trader.onApplied(ctx, operationID, offerUUID, orderUUID, offerType)
 	}
 	return confirmed.State, nil
 }

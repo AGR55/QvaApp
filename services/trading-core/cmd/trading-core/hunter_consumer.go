@@ -150,8 +150,8 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 	if consumer.trader != nil {
 		// El mensaje al chat P2P no debe retrasar el aviso al administrador ni
 		// retener al worker de apply mientras QvaPay responde.
-		consumer.trader.onApplied = func(ctx context.Context, operationID, offerUUID, orderUUID string) {
-			go consumer.sendApplyMessage(ctx, operationID, offerUUID, orderUUID)
+		consumer.trader.onApplied = func(ctx context.Context, operationID, offerUUID, orderUUID, offerType string) {
+			go consumer.sendApplyMessage(ctx, operationID, offerUUID, orderUUID, offerType)
 		}
 	}
 	if token, ok := decryptQvaToken(logger); ok {
@@ -197,7 +197,7 @@ type partnerFiatSource interface {
 // justo después de una aplicación real confirmada.
 func (consumer *hunterConsumer) sendApplyMessage(
 	ctx context.Context,
-	operationID, offerUUID, orderUUID string,
+	operationID, offerUUID, orderUUID, offerType string,
 ) {
 	if consumer == nil || consumer.chat == nil {
 		return
@@ -214,6 +214,7 @@ func (consumer *hunterConsumer) sendApplyMessage(
 	if message == "" {
 		return
 	}
+	message = appendApplyInstructions(message, offerType)
 	if runes := []rune(message); len(runes) > 599 {
 		message = string(runes[:599])
 	}
@@ -241,6 +242,34 @@ func (consumer *hunterConsumer) sendApplyMessage(
 			"operation_id", operationID, "offer_uuid", offerUUID,
 			"order_uuid", orderUUID, "message_id", sent.ID)
 	}
+}
+
+// appendApplyInstructions añade al saludo las instrucciones operativas de la
+// operación sin superar el límite de 599 caracteres del chat P2P.
+func appendApplyInstructions(message, offerType string) string {
+	suffix := "Cuando realices el pago, márcalo en QvaPay. Al finalizar, recuerda valorar."
+	if strings.EqualFold(strings.TrimSpace(offerType), "sell") {
+		// Mi compra: la contraparte vende QUSD. Sólo esta operación permite
+		// cancelación automática por petición en el chat.
+		suffix = "Si deseas cancelar, escribe «cancelar» en este chat. Realizaré el pago y lo marcaré en QvaPay. Al finalizar, recuerda valorar."
+	}
+	lower := strings.ToLower(message)
+	if strings.Contains(lower, strings.ToLower(suffix)) {
+		return message
+	}
+	addition := "\n\n" + suffix
+	base := []rune(message)
+	additionRunes := []rune(addition)
+	if len(base)+len(additionRunes) > 599 {
+		keep := 599 - len(additionRunes)
+		if keep < 0 {
+			keep = 0
+		}
+		if len(base) > keep {
+			base = base[:keep]
+		}
+	}
+	return string(base) + addition
 }
 
 func decryptQvaToken(logger *slog.Logger) (string, bool) {
@@ -587,9 +616,18 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 			}
 			executeStarted := time.Now()
 			trace := &applyTrace{}
+			offerType := task.payload.OfferType
+			if offerType == "" {
+				switch task.payload.Side {
+				case "buy":
+					offerType = "sell"
+				case "sell":
+					offerType = "buy"
+				}
+			}
 			state, err := consumer.trader.Execute(
 				withApplyTrace(ctx, trace), consumer.operationRepo, task.eventID, task.payload.OfferUUID,
-				task.amount, task.flexible)
+				task.amount, task.flexible, offerType)
 			executeMS := time.Since(executeStarted).Milliseconds()
 			timing := trace.snapshot(task.payload.ReceivedAt)
 			if err != nil {

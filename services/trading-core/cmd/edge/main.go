@@ -51,6 +51,9 @@ type config struct {
 	MutationsEnabled bool
 	MutationsLive    bool
 	LiveDashboard    bool
+	ChatWatchEnabled bool
+	ChatAutoCancel   bool
+	ChatWatchMS      int
 	QvaToken         string
 	MutationBaseURL  string
 	HunterFeedURL    string
@@ -244,6 +247,12 @@ func run(logger *slog.Logger) error {
 				} else if token, err := vaultClient.Decrypt(cfg.QvaToken); err != nil {
 					logger.Warn("QvaPay live deshabilitado: token inválido", "error", err)
 				} else {
+					var chatClient *qvapay.ChatClient
+					if client, err := qvapay.NewChatClient(cfg.MutationBaseURL, token); err == nil {
+						chatClient = client
+					} else {
+						logger.Warn("chat QvaPay deshabilitado", "error", err)
+					}
 					if cfg.MutationsLive {
 						client := qvapay.NewMutationClient(cfg.MutationBaseURL, token)
 						client.Enable()
@@ -259,6 +268,20 @@ func run(logger *slog.Logger) error {
 									StartedAt: fiatLedgerStartedAt(writePool),
 								}
 								go fiatSync.Run(ctx)
+								if cfg.ChatWatchEnabled && chatClient != nil {
+									store := &edge.PostgresMutationStore{Pool: writePool}
+									watcher := newOperationChatWatcher(
+										readClient, chatClient, client,
+										postgres.NewOperationChatRepository(writePool),
+										localOps, exclusions, store, store, logger,
+									)
+									watcher.interval = time.Duration(cfg.ChatWatchMS) * time.Millisecond
+									watcher.autoCancel = cfg.ChatAutoCancel
+									go watcher.Run(ctx)
+									logger.Info("vigilancia del chat de operaciones habilitada",
+										"interval_ms", cfg.ChatWatchMS,
+										"auto_cancel", cfg.ChatAutoCancel)
+								}
 								logger.Info("bucles de refresco, autocancelación y conciliación fiat habilitados")
 							} else {
 								logger.Warn("bucles de mantenimiento deshabilitados", "error", err)
@@ -273,11 +296,9 @@ func run(logger *slog.Logger) error {
 						} else {
 							logger.Warn("dashboard live deshabilitado", "error", err)
 						}
-						if chatClient, err := qvapay.NewChatClient(cfg.MutationBaseURL, token); err == nil {
+						if chatClient != nil {
 							mutations.Chat = &liveChat{client: chatClient}
 							logger.Info("chat QvaPay LIVE habilitado")
-						} else {
-							logger.Warn("chat live deshabilitado", "error", err)
 						}
 					}
 				}
@@ -630,17 +651,23 @@ func loadConfig() (config, error) {
 		ExtrasFile:      strings.TrimSpace(os.Getenv("EDGE_WEB_EXTRAS_FILE")),
 		CooperativeFile: strings.TrimSpace(os.Getenv("EDGE_COOPERATIVE_FILE")),
 		IconsDir:        strings.TrimSpace(os.Getenv("EDGE_MARKET_ICONS_DIR")),
+
+		ChatWatchEnabled: true,
+		ChatAutoCancel:   true,
+		ChatWatchMS:      15_000,
 	}
 	port, err := strconv.Atoi(cfg.Port)
 	if err != nil || port < 1 || port > 65535 {
 		return config{}, errors.New("PORT inválido")
 	}
 	for name, target := range map[string]*bool{
-		"EDGE_MUTATIONS_ENABLED":      &cfg.MutationsEnabled,
-		"EDGE_MUTATIONS_LIVE":         &cfg.MutationsLive,
-		"EDGE_LIVE_DASHBOARD":         &cfg.LiveDashboard,
-		"EDGE_QVAPAY_WEBHOOK_ENABLED": &cfg.WebhookEnabled,
-		"SYNC_ENABLED":                &cfg.SyncEnabled,
+		"EDGE_MUTATIONS_ENABLED":        &cfg.MutationsEnabled,
+		"EDGE_MUTATIONS_LIVE":           &cfg.MutationsLive,
+		"EDGE_LIVE_DASHBOARD":           &cfg.LiveDashboard,
+		"EDGE_CHAT_WATCH_ENABLED":       &cfg.ChatWatchEnabled,
+		"EDGE_CHAT_AUTO_CANCEL_ENABLED": &cfg.ChatAutoCancel,
+		"EDGE_QVAPAY_WEBHOOK_ENABLED":   &cfg.WebhookEnabled,
+		"SYNC_ENABLED":                  &cfg.SyncEnabled,
 	} {
 		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
 			value, err := strconv.ParseBool(raw)
@@ -649,6 +676,13 @@ func loadConfig() (config, error) {
 			}
 			*target = value
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("EDGE_CHAT_WATCH_INTERVAL_MS")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 2_000 || value > 300_000 {
+			return config{}, errors.New("EDGE_CHAT_WATCH_INTERVAL_MS inválido")
+		}
+		cfg.ChatWatchMS = value
 	}
 	if raw := strings.TrimSpace(os.Getenv("EDGE_SECURE_COOKIES")); raw != "" {
 		value, err := strconv.ParseBool(raw)

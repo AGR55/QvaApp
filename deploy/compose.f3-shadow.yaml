@@ -286,6 +286,8 @@ services:
       - /migrations/0024_hunter_created_at_index.sql
       - -f
       - /migrations/0025_pg_stat_statements.sql
+      - -f
+      - /migrations/0026_operation_chat_watcher.sql
     networks:
       - shadow
     read_only: true

@@ -80,7 +80,7 @@ func TestAutoTraderDryRunDoesNotCallQvaPay(t *testing.T) {
 	repo := &fakeOperationRepo{operation: reservedOperation(t)}
 	executor := &fakeExecutor{}
 	trader := &autoTrader{dryRun: true, executor: executor}
-	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true)
+	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true, "sell")
 	if err != nil || state != core.StateDryRun || executor.calls != 0 {
 		t.Fatalf("state=%s err=%v calls=%d", state, err, executor.calls)
 	}
@@ -102,7 +102,7 @@ func TestAutoTraderLiveOutcomes(t *testing.T) {
 			repo := &fakeOperationRepo{operation: reservedOperation(t)}
 			executor := &fakeExecutor{err: tc.err, order: "order-1"}
 			trader := &autoTrader{executor: executor}
-			state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true)
+			state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true, "sell")
 			if (err != nil) != tc.wantErr || state != tc.state || executor.calls != 1 {
 				t.Fatalf("state=%s err=%v calls=%d", state, err, executor.calls)
 			}
@@ -152,15 +152,17 @@ func TestAutoTraderSoloNotificaAplicacionesNuevas(t *testing.T) {
 			repo := &fakeOperationRepo{operation: operation}
 			calls := 0
 			order := ""
+			offerType := ""
 			trader := &autoTrader{
 				dryRun: tc.dryRun, executor: &fakeExecutor{err: tc.err, order: "order-1"},
-				onApplied: func(_ context.Context, _, _, orderUUID string) {
+				onApplied: func(_ context.Context, _, _, orderUUID, appliedOfferType string) {
 					calls++
 					order = orderUUID
+					offerType = appliedOfferType
 				},
 			}
 			if _, err := trader.Execute(context.Background(), repo, "op-1", "offer-1",
-				decimal.MustParse("10"), true); (err != nil) != tc.wantErr {
+				decimal.MustParse("10"), true, "sell"); (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr=%v", err, tc.wantErr)
 			}
 			if calls != tc.want {
@@ -168,6 +170,9 @@ func TestAutoTraderSoloNotificaAplicacionesNuevas(t *testing.T) {
 			}
 			if tc.want > 0 && order != "order-1" {
 				t.Fatalf("order = %q", order)
+			}
+			if tc.want > 0 && offerType != "sell" {
+				t.Fatalf("offerType = %q, quiero sell", offerType)
 			}
 		})
 	}
@@ -180,7 +185,7 @@ func TestAutoTraderConfirmedIsIdempotent(t *testing.T) {
 	repo := &fakeOperationRepo{operation: operation}
 	executor := &fakeExecutor{order: "order-1"}
 	trader := &autoTrader{executor: executor}
-	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true)
+	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true, "sell")
 	if err != nil || state != core.StateConfirmed || executor.calls != 0 {
 		t.Fatalf("state=%s err=%v calls=%d", state, err, executor.calls)
 	}
@@ -310,7 +315,7 @@ func TestAutoTraderFixedOfferNeedsNoOrder(t *testing.T) {
 	repo := &fakeOperationRepo{operation: reservedOperation(t)}
 	executor := &fakeExecutor{order: ""}
 	trader := &autoTrader{executor: executor}
-	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), false)
+	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), false, "sell")
 	if err != nil || state != core.StateConfirmed || executor.calls != 1 {
 		t.Fatalf("state=%s err=%v calls=%d", state, err, executor.calls)
 	}
@@ -467,7 +472,7 @@ func TestAutoTraderNoReaplicaUnaOperacionYaEnviada(t *testing.T) {
 	repo := &fakeOperationRepo{operation: operation}
 	executor := &fakeExecutor{order: "order-1"}
 	trader := &autoTrader{executor: executor}
-	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true)
+	state, err := trader.Execute(context.Background(), repo, "op-1", "offer-1", decimal.MustParse("10"), true, "sell")
 	if err != nil {
 		t.Fatal(err)
 	}

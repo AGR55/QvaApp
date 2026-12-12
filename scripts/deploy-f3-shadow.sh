@@ -110,12 +110,13 @@ retention_indexes_migration_file="$release_dir/services/db/migrations/0022_reten
 autovacuum_tuning_migration_file="$release_dir/services/db/migrations/0023_autovacuum_tuning.sql"
 hunter_created_at_index_migration_file="$release_dir/services/db/migrations/0024_hunter_created_at_index.sql"
 pg_stat_statements_migration_file="$release_dir/services/db/migrations/0025_pg_stat_statements.sql"
+operation_chat_watcher_migration_file="$release_dir/services/db/migrations/0026_operation_chat_watcher.sql"
 if [[ ! -f $compose_file || ! -f $release_dir/services/trading-core/Dockerfile.binary ]]; then
   echo "El archivo de release no contiene el despliegue F3 esperado." >&2
   exit 2
 fi
-if [[ ! -f $migration_file || ! -f $invariants_migration_file || ! -f $soak_migration_file || ! -f $qvapay_migration_file || ! -f $offers_migration_file || ! -f $hunter_migration_file || ! -f $hunter_events_migration_file || ! -f $hunter_source_migration_file || ! -f $core_decisions_migration_file || ! -f $core_executions_migration_file || ! -f $core_operations_migration_file || ! -f $push_subscriptions_migration_file || ! -f $transactions_migration_file || ! -f $runtime_config_migration_file || ! -f $service_delivery_migration_file || ! -f $core_operations_offer_migration_file || ! -f $fiat_ledger_balance_migration_file || ! -f $core_decisions_audit_index_migration_file || ! -f $retention_indexes_migration_file || ! -f $autovacuum_tuning_migration_file || ! -f $hunter_created_at_index_migration_file || ! -f $pg_stat_statements_migration_file ]]; then
-  echo "El release no contiene las migraciones shadow 0004/0005/0006/0007/0008/0009/0010/0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021/0022/0023/0024/0025." >&2
+if [[ ! -f $migration_file || ! -f $invariants_migration_file || ! -f $soak_migration_file || ! -f $qvapay_migration_file || ! -f $offers_migration_file || ! -f $hunter_migration_file || ! -f $hunter_events_migration_file || ! -f $hunter_source_migration_file || ! -f $core_decisions_migration_file || ! -f $core_executions_migration_file || ! -f $core_operations_migration_file || ! -f $push_subscriptions_migration_file || ! -f $transactions_migration_file || ! -f $runtime_config_migration_file || ! -f $service_delivery_migration_file || ! -f $core_operations_offer_migration_file || ! -f $fiat_ledger_balance_migration_file || ! -f $core_decisions_audit_index_migration_file || ! -f $retention_indexes_migration_file || ! -f $autovacuum_tuning_migration_file || ! -f $hunter_created_at_index_migration_file || ! -f $pg_stat_statements_migration_file || ! -f $operation_chat_watcher_migration_file ]]; then
+  echo "El release no contiene las migraciones shadow 0004/0005/0006/0007/0008/0009/0010/0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021/0022/0023/0024/0025/0026." >&2
   exit 2
 fi
 
@@ -296,6 +297,12 @@ PY
       trusted_origin=${trusted_origin%\"}
       existing_edge_live=$(sed -n 's/^EDGE_MUTATIONS_LIVE=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
       existing_edge_live=${existing_edge_live:-false}
+      existing_chat_watch=$(sed -n 's/^EDGE_CHAT_WATCH_ENABLED=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
+      existing_chat_watch=${existing_chat_watch:-true}
+      existing_chat_cancel=$(sed -n 's/^EDGE_CHAT_AUTO_CANCEL_ENABLED=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
+      existing_chat_cancel=${existing_chat_cancel:-true}
+      existing_chat_interval=$(sed -n 's/^EDGE_CHAT_WATCH_INTERVAL_MS=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
+      existing_chat_interval=${existing_chat_interval:-15000}
       temporary_edge_env=$(mktemp "$app_root/edge.env.XXXXXX")
       {
         printf 'EDGE_ADMIN_PASSWORD=%s\n' "$edge_password"
@@ -306,6 +313,9 @@ PY
         printf 'EDGE_MUTATIONS_ENABLED=true\n'
         printf 'EDGE_MUTATIONS_LIVE=%s\n' "$existing_edge_live"
         printf 'EDGE_LIVE_DASHBOARD=true\n'
+        printf 'EDGE_CHAT_WATCH_ENABLED=%s\n' "$existing_chat_watch"
+        printf 'EDGE_CHAT_AUTO_CANCEL_ENABLED=%s\n' "$existing_chat_cancel"
+        printf 'EDGE_CHAT_WATCH_INTERVAL_MS=%s\n' "$existing_chat_interval"
         if [[ -n ${encrypted_token:-} ]]; then
           printf 'QVA_TOKEN_CIPHERTEXT=%s\n' "$encrypted_token"
         fi
