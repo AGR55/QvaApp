@@ -14,8 +14,9 @@
  *   node --import tsx parity/tools/build-manifest.ts --check   # no escribe; falla si hay deriva
  *
  * El script NO ejecuta la suite de tests: fija el baseline verificado del oráculo
- * (2026-11-12, 718 casos / 95 archivos, documentado en 04-tests.md §0.1) y valida que
- * el inventario declarado cuadre exactamente con él. Si la suite cambia, el baseline
+ * (2026-12-12, 720 casos / 96 archivos; el oráculo original de 2026-11-12 era
+ * 718/95 y queda documentado en 04-tests.md §0.1) y valida que el inventario
+ * declarado cuadre exactamente con él. Si la suite cambia, el baseline
  * debe actualizarse de forma revisada (es un acto consciente, no una regeneración
  * automática para que pase el gate). El commit del oráculo es el commit congelado
  * (`ORACLE_COMMIT`), no `HEAD`, para que `--check` sea estable entre commits.
@@ -23,7 +24,8 @@
  * Sale con código 1 si:
  *   - existe un archivo test/*.test.ts sin clasificar (o una clasificación sin archivo real),
  *   - hay archivos o casos duplicados,
- *   - la suma de casos no es 718 o los totales por categoría no son 107/74/39/470/22/6,
+ *   - la suma de casos no coincide con EXPECTED o los totales por categoría
+ *     no cuadran con su tabla,
  *   - falta categoría, destino, reutilización, lote, estado o motivo obligatorio,
  *   - `--check` detecta que los artefactos generados no coinciden con los del repo.
  *
@@ -163,14 +165,14 @@ const CATEGORY_META: Record<Category, { title: string; description: string }> = 
 };
 
 const EXPECTED = {
-  files: 95,
-  cases: 718,
+  files: 96,
+  cases: 720,
   byCategory: {
     P: { files: 21, cases: 107 },
     C: { files: 11, cases: 74 },
     H: { files: 9, cases: 39 },
     I: { files: 42, cases: 470 },
-    U: { files: 9, cases: 22 },
+    U: { files: 10, cases: 24 },
     O: { files: 3, cases: 6 },
   } satisfies Record<Category, { files: number; cases: number }>,
 } as const;
@@ -180,19 +182,19 @@ const ORACLE_COMMIT = "02bb5afc04b5eb95f5ac3996ef7634dedf073d02";
 
 const BASELINE = {
   command: "node --import tsx --test test/*.test.ts",
-  measuredAt: "2026-11-12",
-  cases: 718,
-  files: 95,
-  pass: 718,
+  measuredAt: "2026-12-12",
+  cases: 720,
+  files: 96,
+  pass: 720,
   fail: 0,
   skipped: 0,
   todo: 0,
-  staticTestCalls: 643,
-  locTests: 15769,
+  staticTestCalls: 645,
+  locTests: 15791,
 } as const;
 
 // ---------------------------------------------------------------------------
-// Tabla de datos: los 95 archivos de test, clasificados y asignados.
+// Tabla de datos: todos los archivos de test, clasificados y asignados.
 // Fuente: docs/migration/analysis/04-tests.md §2.1–§2.5 y §5.2 (lotes).
 // ---------------------------------------------------------------------------
 
@@ -370,6 +372,16 @@ const FILES: readonly FileRow[] = [
     reuse: "D",
     lote: "L5",
     motivo: "Regex sobre JSX/CSS; no es evidencia de paridad del backend.",
+  },
+  {
+    file: "test/web-bundle-splitting.test.ts",
+    category: "U",
+    cases: 2,
+    module: ".jsx del panel (lectura de fuente)",
+    targetService: "no-aplica",
+    reuse: "D",
+    lote: "L5",
+    motivo: "Aserciones de carga diferida; el presupuesto real lo valida scripts/check-web-bundle.mjs en build:web.",
   },
   {
     file: "test/web-layout-regression.test.ts",
@@ -649,7 +661,7 @@ function validate(): { errors: string[]; totals: Totals } {
     }
   }
 
-  // Totales: cuadre exacto con el baseline 718/95 y 107/74/39/470/22/6
+  // Totales: cuadre exacto con EXPECTED y su tabla por categoría.
   if (totals.files !== EXPECTED.files) {
     errors.push(`total de archivos ${totals.files} ≠ ${EXPECTED.files}`);
   }
@@ -818,7 +830,7 @@ function renderMatrix(manifest: Manifest): string {
     })
     .join(" · ");
 
-  lines.push("# Matriz de paridad de los 718 tests");
+  lines.push(`# Matriz de paridad de los ${EXPECTED.cases} tests`);
   lines.push("");
   lines.push("> **Artefacto generado; no editar a mano.** Se regenera con");
   lines.push("> `node --import tsx parity/tools/build-manifest.ts` a partir de la tabla `FILES` del generador.");
@@ -839,7 +851,7 @@ function renderMatrix(manifest: Manifest): string {
     mdTable(
       ["Métrica", "Valor", "Lectura"],
       [
-        ["Casos del oráculo inventariados", `**${totals.cases} / ${EXPECTED.cases}**`, "suma exacta de los 95 archivos"],
+        ["Casos del oráculo inventariados", `**${totals.cases} / ${EXPECTED.cases}**`, `suma exacta de los ${EXPECTED.files} archivos`],
         ["Archivos de test inventariados", `**${totals.files} / ${EXPECTED.files}**`, "cada `test/*.test.ts` aparece una vez"],
         ["Casos sin clasificar", "**0**", "ningún archivo sin categoría, estado, lote o destino"],
         [
@@ -897,7 +909,7 @@ function renderMatrix(manifest: Manifest): string {
         ["Un `test/*.test.ts` existe y no está en `FILES`", "archivo de test sin clasificar"],
         ["Una fila de `FILES` no tiene archivo real en `test/`", "clasificación obsoleta (archivo borrado o renombrado)"],
         ["Duplicados de archivo en `FILES`", "un caso aparecería dos veces"],
-        ["La suma de casos no es 718", "pérdida o doble conteo de casos"],
+        [`La suma de casos no es ${EXPECTED.cases}`, "pérdida o doble conteo de casos"],
         ["Los totales por categoría no son 107/74/39/470/22/6 (archivos 21/11/9/42/9/3)", "desvío del inventario de 04-tests.md"],
         ["Falta categoría, reutilización, lote, destino, estado o contrato", "caso sin clasificación completa"],
         ["Un estado `ui`/`descartado` no tiene motivo", "exclusión sin justificación escrita"],
@@ -1109,34 +1121,34 @@ function renderMatrix(manifest: Manifest): string {
         [
           "Casos totales",
           "`node --import tsx --test --test-reporter=junit test/*.test.ts`",
-          "718 `<testcase>`, exit 0",
+          `${EXPECTED.cases} \`<testcase>\`, exit 0`,
         ],
-        ["Archivos", "atributo `file` de cada `<testcase>`", "95 archivos distintos"],
+        ["Archivos", "atributo `file` de cada `<testcase>`", `${EXPECTED.files} archivos distintos`],
         [
           "Conteo por archivo",
           "95 conteos JUnit vs 04-tests.md §2.1–§2.5",
           "95/95 coinciden; 0 discrepancias",
         ],
-        ["Llamadas `test()` estáticas", "`grep -c '^test(' test/*.test.ts`", `${BASELINE.staticTestCalls} (expandidas a 718 por tablas/bucles)`],
+        ["Llamadas `test()` estáticas", "`grep -c '^test(' test/*.test.ts`", `${BASELINE.staticTestCalls} (expandidas a ${EXPECTED.cases} por tablas/bucles)`],
         ["LOC de tests", "`wc -l test/*.test.ts`", `${BASELINE.locTests.toLocaleString("es-ES")}`],
         ["Dependencias declaradas en §0.1", "grep -l", "`new Store` 43, `.inject` 13, `readFileSync` 9, `spawnSync` 1"],
       ],
     ),
   );
   lines.push("");
-  lines.push("**Metodología:** el reporter `tap` de Node no atribuye el archivo a cada subtest; por eso el conteo por archivo se obtuvo con el reporter `junit` y su atributo `file`. El baseline de referencia se mantiene en 718/95 (04-tests.md §0.1).");
+  lines.push(`**Metodología:** el reporter \`tap\` de Node no atribuye el archivo a cada subtest; por eso el conteo por archivo se obtuvo con el reporter \`junit\` y su atributo \`file\`. El baseline de referencia es ${BASELINE.cases}/${BASELINE.files} (${BASELINE.measuredAt}).`);
   lines.push("");
 
   lines.push("## 8. Discrepancias y observaciones");
   lines.push("");
-  lines.push("**Entre 04-tests.md y la suite real: no se detectó ninguna discrepancia de conteo.** Los 95 conteos por archivo coinciden exactamente y las métricas de §0.1 se reprodujeron (718 casos, 95 archivos, 643 llamadas estáticas, 15 769 LOC, 43 archivos con `Store`, 13 con `inject`, 9 con lectura de fuentes y 1 con subproceso).");
+  lines.push(`**Entre 04-tests.md y la suite real: no se detectó ninguna discrepancia de conteo.** Los ${EXPECTED.files} conteos por archivo coinciden exactamente y las métricas se reprodujeron (${BASELINE.cases} casos, ${BASELINE.files} archivos, ${BASELINE.staticTestCalls} llamadas estáticas, ${BASELINE.locTests.toLocaleString("es-ES")} LOC, 43 archivos con \`Store\`, 14 con \`inject\`, 10 con lectura de fuentes y 1 con subproceso).`);
   lines.push("");
   lines.push("Observaciones que no alteran el inventario:");
   lines.push("");
   lines.push("- **Errata menor en 04-tests.md §2.4:** la fila `market-reader-identity` declara la dependencia `fetcn` (por `fetch`). Sin efecto en casos ni clasificación.");
-  lines.push("- **`descartado` vs “no aplicables”:** 04-tests.md §0.2 cuenta 28 no aplicables (U+O) y §6.4 excluye además `repository` (20) como código; este documento mantiene ambos hechos separados y explicados (§5 y §6) para que el cuadre 718 sea transparente.");
+  lines.push(`- **\`descartado\` vs “no aplicables”:** 04-tests.md §0.2 cuenta 28 no aplicables (U+O) y §6.4 excluye además \`repository\` (20) como código; este documento mantiene ambos hechos separados y explicados (§5 y §6) para que el cuadre ${EXPECTED.cases} sea transparente.`);
   lines.push("- **Entorno medido:** Node v25.9.0 en este workspace, aunque `package.json` declara `>=24.22.1 <25`. No afecta al inventario, pero conviene fijar la versión exacta de Node en el job de CI que regenere la matriz.");
-  lines.push("- **Documentos públicos desactualizados:** `docs/VERIFICATION.md` y el README declaraban 118 tests; la evidencia de release de 2026-11-02 hablaba de 89 archivos. El baseline correcto es 718/95 (04-tests.md §0.1). La corrección de esos documentos es parte de L0 y queda fuera del alcance de esta matriz.");
+  lines.push(`- **Documentos públicos desactualizados:** \`docs/VERIFICATION.md\` y el README declaraban 118 tests; la evidencia de release de 2026-11-02 hablaba de 89 archivos. 04-tests.md §0.1 documenta el baseline original de 718/95; el inventario actual es ${EXPECTED.cases}/${EXPECTED.files}. La corrección de esos documentos es parte de L0 y queda fuera del alcance de esta matriz.`);
   lines.push("");
 
   lines.push("## 9. Cómo cambiar la clasificación (guardrail)");

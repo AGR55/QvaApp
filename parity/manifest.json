@@ -9,25 +9,25 @@
   },
   "baseline": {
     "command": "node --import tsx --test test/*.test.ts",
-    "measuredAt": "2026-11-12",
-    "cases": 718,
-    "files": 95,
-    "pass": 718,
+    "measuredAt": "2026-12-12",
+    "cases": 720,
+    "files": 96,
+    "pass": 720,
     "fail": 0,
     "skipped": 0,
     "todo": 0,
-    "staticTestCalls": 643,
-    "locTests": 15769
+    "staticTestCalls": 645,
+    "locTests": 15791
   },
   "totals": {
-    "files": 95,
-    "cases": 718,
+    "files": 96,
+    "cases": 720,
     "byCategory": {
       "P": 107,
       "C": 74,
       "H": 39,
       "I": 470,
-      "U": 22,
+      "U": 24,
       "O": 6
     },
     "byCategoryFiles": {
@@ -35,7 +35,7 @@
       "C": 11,
       "H": 9,
       "I": 42,
-      "U": 9,
+      "U": 10,
       "O": 3
     },
     "byStatus": {
@@ -43,7 +43,7 @@
       "golden": 444,
       "contract": 113,
       "property": 6,
-      "ui": 22,
+      "ui": 24,
       "descartado": 26
     },
     "byLote": {
@@ -64,8 +64,8 @@
         "cases": 172
       },
       "L5": {
-        "files": 12,
-        "cases": 28
+        "files": 13,
+        "cases": 30
       }
     },
     "byTargetService": {
@@ -118,8 +118,8 @@
         "cases": 23
       },
       "no-aplica": {
-        "files": 12,
-        "cases": 28
+        "files": 13,
+        "cases": 30
       }
     },
     "byE1Service": {
@@ -140,14 +140,14 @@
         "cases": 25
       },
       "no-aplica": {
-        "files": 12,
-        "cases": 28
+        "files": 13,
+        "cases": 30
       }
     },
     "parityCases": 670,
-    "nonApplicableBackendCases": 28,
+    "nonApplicableBackendCases": 30,
     "repositoryCases": 20,
-    "nonApplicableCases": 48,
+    "nonApplicableCases": 50,
     "unclassifiedCases": 0
   },
   "generator": {
@@ -1226,6 +1226,18 @@
       "lote": "L5",
       "status": "ui",
       "motivo": "Regex sobre JSX/CSS; no es evidencia de paridad del backend."
+    },
+    {
+      "file": "test/web-bundle-splitting.test.ts",
+      "category": "U",
+      "cases": 2,
+      "module": ".jsx del panel (lectura de fuente)",
+      "targetService": "no-aplica",
+      "e1Service": "no-aplica",
+      "reuse": "D",
+      "lote": "L5",
+      "status": "ui",
+      "motivo": "Aserciones de carga diferida; el presupuesto real lo valida scripts/check-web-bundle.mjs en build:web."
     },
     {
       "file": "test/web-layout-regression.test.ts",

@@ -6,7 +6,8 @@ import { Freshness, Panel, Skeleton, ViewHead } from "../components/common.jsx";
 import { money } from "../lib/format.js";
 import { requestJson } from "../lib/http.js";
 import { indexDecimalPlaces, median, ownOfferFiatTotal, roundRateForIndex } from "../../src/market-math.js";
-import { Button, IconButton, Input, Select } from "../components/ui.jsx";
+import { Button, IconButton, Input } from "../components/ui.jsx";
+import { Select } from "../components/select.jsx";
 import { Field, FieldGroup, FieldLabel } from "../components/ui/field.tsx";
 import {
   Dialog,

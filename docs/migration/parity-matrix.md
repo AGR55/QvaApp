@@ -1,4 +1,4 @@
-# Matriz de paridad de los 718 tests
+# Matriz de paridad de los 720 tests
 
 > **Artefacto generado; no editar a mano.** Se regenera con
 > `node --import tsx parity/tools/build-manifest.ts` a partir de la tabla `FILES` del generador.
@@ -6,25 +6,25 @@
 >
 > - **Esquema:** `qvaapply.parity/v1` (canonicalVersion 1, generator v1)
 > - **Oráculo:** TypeScript @ `02bb5afc04b5eb95f5ac3996ef7634dedf073d02`, `srcHash` `sha256:a73d0b0d5c9b77107f7724f243df28fef3cac83b559cfcba2d53b3001128cffa`
-> - **Baseline verificado:** 718 pass / 0 fail / 0 skipped / 0 todo, 95 archivos (`node --import tsx --test test/*.test.ts`, 2026-11-12)
+> - **Baseline verificado:** 720 pass / 0 fail / 0 skipped / 0 todo, 96 archivos (`node --import tsx --test test/*.test.ts`, 2026-12-12)
 > - **Fuentes normativas:** [04-tests.md](analysis/04-tests.md) §2 y §5.2, [verification.md](verification.md) §L0, [target-architecture.md](target-architecture.md) §3.1
 
 ## 0. Resumen ejecutivo
 
-La suite TypeScript de `test/*.test.ts` es el oráculo de la migración a Go. Esta matriz demuestra que **los 718 casos de los 95 archivos están clasificados exactamente una vez** y que cada archivo tiene lote de migración, destino lógico y servicio E1. El gate L0 de [verification.md](verification.md) exige **0 casos sin clasificar**: se cumple.
+La suite TypeScript de `test/*.test.ts` es el oráculo de la migración a Go. Esta matriz demuestra que **los 720 casos de los 96 archivos están clasificados exactamente una vez** y que cada archivo tiene lote de migración, destino lógico y servicio E1. El gate L0 de [verification.md](verification.md) exige **0 casos sin clasificar**: se cumple.
 
 | Métrica | Valor | Lectura |
 | --- | --- | --- |
-| Casos del oráculo inventariados | **718 / 718** | suma exacta de los 95 archivos |
-| Archivos de test inventariados | **95 / 95** | cada `test/*.test.ts` aparece una vez |
+| Casos del oráculo inventariados | **720 / 720** | suma exacta de los 96 archivos |
+| Archivos de test inventariados | **96 / 96** | cada `test/*.test.ts` aparece una vez |
 | Casos sin clasificar | **0** | ningún archivo sin categoría, estado, lote o destino |
-| Casos con vía de paridad ejecutable | **670 (93,3 %)** | portable 107 + contract 113 + golden 444 + property 6 |
-| No aplicables al backend (U + O) | **28 (3,9 %)** | ui 22 + descartado 6 |
+| Casos con vía de paridad ejecutable | **670 (93,1 %)** | portable 107 + contract 113 + golden 444 + property 6 |
+| No aplicables al backend (U + O) | **30 (4,2 %)** | ui 24 + descartado 6 |
 | `repository` reemplazado por verificación de datos | **20 (2,8 %)** | estado `descartado`, justificación en §6 |
-| Totales por categoría | **107 / 74 / 39 / 470 / 22 / 6** | P 21 · C 11 · H 9 · I 42 · U 9 · O 3 archivos |
-| Totales por lote | **L1 107 · L2 113 · L3 298 · L4 172 · L5 28** | L1–L4 = 690 casos; L5 = 28 no migran |
+| Totales por categoría | **107 / 74 / 39 / 470 / 24 / 6** | P 21 · C 11 · H 9 · I 42 · U 10 · O 3 archivos |
+| Totales por lote | **L1 107 · L2 113 · L3 298 · L4 172 · L5 30** | L1–L4 = 690 casos; L5 = 30 no migran |
 
-**Lectura:** 670 casos (93,3 %) tienen vía de paridad ejecutable contra Go; 28 (3,9 %) son UI/operaciones no aplicables; 20 (2,8 %) son el caso especial `repository`, cuya garantía pasa a la verificación de migración de datos. La suma 670 + 28 + 20 = 718.
+**Lectura:** 670 casos (93,1 %) tienen vía de paridad ejecutable contra Go; 30 (4,2 %) son UI/operaciones no aplicables; 20 (2,8 %) son el caso especial `repository`, cuya garantía pasa a la verificación de migración de datos. La suma 670 + 30 + 20 = 720.
 
 ## 1. Cómo se genera y se valida
 
@@ -45,7 +45,7 @@ El generador **no ejecuta la suite** (tarda ~15 s y no aporta al inventario): fi
 | Un `test/*.test.ts` existe y no está en `FILES` | archivo de test sin clasificar |
 | Una fila de `FILES` no tiene archivo real en `test/` | clasificación obsoleta (archivo borrado o renombrado) |
 | Duplicados de archivo en `FILES` | un caso aparecería dos veces |
-| La suma de casos no es 718 | pérdida o doble conteo de casos |
+| La suma de casos no es 720 | pérdida o doble conteo de casos |
 | Los totales por categoría no son 107/74/39/470/22/6 (archivos 21/11/9/42/9/3) | desvío del inventario de 04-tests.md |
 | Falta categoría, reutilización, lote, destino, estado o contrato | caso sin clasificación completa |
 | Un estado `ui`/`descartado` no tiene motivo | exclusión sin justificación escrita |
@@ -64,9 +64,9 @@ Estados de [verification.md](verification.md) §L0 aplicados a la taxonomía de 
 | C — contrato de adaptador | 11 | 74 | `contract` (cassette/fixture) | B | L2 |
 | H — superficie HTTP | 9 | 39 | `contract` (HTTP scripted, K10) | B | L2 |
 | I — integración durable | 42 | 470 | `golden` 38/444 · `property` 3/6 · `descartado` 1/20 | B / C / D | L3–L4 |
-| U — UI/React/estructura de fuente | 9 | 22 | `ui` | D | L5 |
+| U — UI/React/estructura de fuente | 10 | 24 | `ui` | D | L5 |
 | O — despliegue/scripts/reportes | 3 | 6 | `descartado` | D | L5 |
-| **Total** | **95** | **718** | 6 estados, 0 sin clasificar | — | L1–L5 |
+| **Total** | **96** | **720** | 6 estados, 0 sin clasificar | — | L1–L5 |
 
 | Estado | Significado operativo (verification.md §L0) | Archivos | Casos |
 | --- | --- | --- | --- |
@@ -74,10 +74,10 @@ Estados de [verification.md](verification.md) §L0 aplicados a la taxonomía de 
 | `golden` | se cubre con fixture dorado ejecutado contra Go (replay/golden extraído) | 38 | 444 |
 | `contract` | se cubre con la suite de contratos (QvaPay/HTTP/webhook/SSE) | 20 | 113 |
 | `property` | se cubre con property-based testing (tiempo/interleaving no determinista) | 3 | 6 |
-| `ui` | se conserva en el frontend / smoke visual; fuera del score de backend | 9 | 22 |
+| `ui` | se conserva en el frontend / smoke visual; fuera del score de backend | 10 | 24 |
 | `descartado` | excluido del score con justificación escrita (O + `repository`) | 4 | 26 |
 
-`descartado` agrupa 26 casos = 6 de O (despliegue/scripts) + 20 de `repository` (ver §6). Los 28 casos “no aplicables al backend” de 04-tests.md §0.2 son solo U+O; `repository` es una exclusión adicional de código ejecutable, no una pérdida de cobertura: se sustituye por la verificación de migración de datos.
+`descartado` agrupa 26 casos = 6 de O (despliegue/scripts) + 20 de `repository` (ver §6). Los 30 casos “no aplicables al backend” de 04-tests.md §0.2 son solo U+O; `repository` es una exclusión adicional de código ejecutable, no una pérdida de cobertura: se sustituye por la verificación de migración de datos.
 
 ### Lotes de migración
 
@@ -87,9 +87,9 @@ Estados de [verification.md](verification.md) §L0 aplicados a la taxonomía de 
 | L2 | F2 — contratos y HTTP | 20 | 113 | QvaPay (K1–K7), SSE, push/Telegram (K14) y superficie HTTP (K10) |
 | L3 | F3 — núcleo monetario | 21 | 298 | reservas, intenciones, mutaciones, compensación, conciliación, ledger |
 | L4 | F4 — mercado y lecturas | 21 | 172 | ingesta, dedupe, notificaciones, chat, analítica, insights |
-| L5 | F5 — UI y operaciones | 12 | 28 | no migran; quedan como deuda del frontend/scripts |
+| L5 | F5 — UI y operaciones | 13 | 30 | no migran; quedan como deuda del frontend/scripts |
 
-Cuadre: L1 107 + L2 113 = 220 (220, objetivo de la semana 1 de 04-tests.md §0.4); L3+L4 = 470; total con L5 = 718.
+Cuadre: L1 107 + L2 113 = 220 (220, objetivo de la semana 1 de 04-tests.md §0.4); L3+L4 = 470; total con L5 = 720.
 
 ### Destinos lógicos y servicios E1
 
@@ -101,7 +101,7 @@ Un destino lógico puede persistir como servicio propio o resolverse dentro de `
 | edge | 14 | 60 | 60 | 0 |
 | notifier | 11 | 56 | 56 | 0 |
 | analytics | 2 | 25 | 25 | 0 |
-| no-aplica | 12 | 28 | 0 | 28 |
+| no-aplica | 13 | 30 | 0 | 30 |
 
 | Destino lógico | Servicio E1 | Archivos | Casos |
 | --- | --- | --- | --- |
@@ -116,7 +116,7 @@ Un destino lógico puede persistir como servicio propio o resolverse dentro de `
 | chat | notifier | 3 | 20 |
 | analytics | analytics | 2 | 25 |
 | sync-coop-adapter | trading-core | 2 | 23 |
-| no-aplica | no-aplica | 12 | 28 |
+| no-aplica | no-aplica | 13 | 30 |
 
 Solo se listan destinos con al menos un archivo primario. `audit` aparece como destino secundario (p. ej. `repository`, `hunting-query-performance`, `bulk-dismiss-http`) y sus casos se contabilizan en el servicio primario para no duplicar cobertura; `secondaryServices` del manifest conserva el detalle.
 
@@ -233,7 +233,7 @@ Secuencias con estado persistido; se instrumentan como replay stateful o golden 
 | `test/trading-analytics.test.ts` | 18 | trading-analytics.ts, dashboard.ts | analytics | analytics | B | L4 | `golden` |
 | `test/trading-automation.test.ts` | 59 | trading.ts, qvapay.ts, market-config.ts | money-core | trading-core | B | L3 | `golden` |
 
-### U — UI / React / estructura de fuente — 9 archivos / 22 casos
+### U — UI / React / estructura de fuente — 10 archivos / 24 casos
 
 Afirman sobre texto de `.tsx`, `.css` o estructura de fuentes del frontend. No son evidencia de paridad del backend. Estado `ui`: se conservan en el frontend y quedan fuera del score.
 
@@ -246,6 +246,7 @@ Afirman sobre texto de `.tsx`, `.css` o estructura de fuentes del frontend. No s
 | `test/server-dashboard-cache-regression.test.ts` | 3 | web/hooks y src/index.ts (lectura de fuente) | no-aplica | no-aplica | D | L5 | `ui` |
 | `test/telegram-menu-regression.test.ts` | 2 | src/telegram-menu.ts (regex sobre fuente) | no-aplica | no-aplica | D | L5 | `ui` |
 | `test/ui-recovery-regression.test.ts` | 4 | .jsx/.css del panel (lectura de fuente) | no-aplica | no-aplica | D | L5 | `ui` |
+| `test/web-bundle-splitting.test.ts` | 2 | .jsx del panel (lectura de fuente) | no-aplica | no-aplica | D | L5 | `ui` |
 | `test/web-layout-regression.test.ts` | 4 | .jsx/.css del panel (lectura de fuente) | no-aplica | no-aplica | D | L5 | `ui` |
 | `test/web-operation-actions.test.ts` | 1 | web/lib (mapeo de body de acciones del navegador) | no-aplica | no-aplica | D | L5 | `ui` |
 
@@ -263,17 +264,17 @@ Prueban shell scripts, configuración de despliegue o reportes operativos, no el
 
 | Comprobación | Fórmula | Resultado |
 | --- | --- | --- |
-| Suma de casos por archivo | Σ `cases` de las 95 filas | 718 = 718 ✅ |
-| Suma de casos por categoría | 107 + 74 + 39 + 470 + 22 + 6 | 718 = 718 ✅ |
-| Suma de archivos por categoría | 21 + 11 + 9 + 42 + 9 + 3 | 95 = 95 ✅ |
-| Suma por estado | 107 + 444 + 113 + 6 + 22 + 26 | 718 = 718 ✅ |
-| Suma por lote | 107 + 113 + 298 + 172 + 28 | 718 = 718 ✅ |
-| Suma por servicio E1 | 549 + 60 + 56 + 25 + 28 | 718 = 718 ✅ |
-| Casos sin clasificar | 718 casos − 718 casos con estado | 0 ✅ (95 archivos con estado de 95) |
+| Suma de casos por archivo | Σ `cases` de las 95 filas | 720 = 720 ✅ |
+| Suma de casos por categoría | 107 + 74 + 39 + 470 + 24 + 6 | 720 = 720 ✅ |
+| Suma de archivos por categoría | 21 + 11 + 9 + 42 + 10 + 3 | 96 = 96 ✅ |
+| Suma por estado | 107 + 444 + 113 + 6 + 24 + 26 | 720 = 720 ✅ |
+| Suma por lote | 107 + 113 + 298 + 172 + 30 | 720 = 720 ✅ |
+| Suma por servicio E1 | 549 + 60 + 56 + 25 + 30 | 720 = 720 ✅ |
+| Casos sin clasificar | 720 casos − 720 casos con estado | 0 ✅ (96 archivos con estado de 96) |
 
-## 5. Casos no aplicables al backend (28)
+## 5. Casos no aplicables al backend (30)
 
-Los 9 archivos U (22 casos) y 3 archivos O (6 casos) de 04-tests.md §2.5 **no suman al score de paridad**. Regla dura: si un caso afirma sobre texto de `.tsx`, `.css`, sobre la forma de una función fuente o sobre un script de despliegue, no es evidencia de paridad del backend Go. Se conservan mientras exista el frontend/scripts TypeScript; su cobertura futura pasa a `visual-smoke`/E2E y verificación operativa.
+Los 10 archivos U (24 casos) y 3 archivos O (6 casos) de 04-tests.md §2.5 **no suman al score de paridad**. Regla dura: si un caso afirma sobre texto de `.tsx`, `.css`, sobre la forma de una función fuente o sobre un script de despliegue, no es evidencia de paridad del backend Go. Se conservan mientras exista el frontend/scripts TypeScript; su cobertura futura pasa a `visual-smoke`/E2E y verificación operativa.
 
 | Archivo | Cat. | Casos | Estado | Motivo |
 | --- | --- | --- | --- | --- |
@@ -284,6 +285,7 @@ Los 9 archivos U (22 casos) y 3 archivos O (6 casos) de 04-tests.md §2.5 **no s
 | `test/server-dashboard-cache-regression.test.ts` | U | 3 | `ui` | Regresión estructural sobre fuentes del panel; sustituible por smoke visual/E2E. |
 | `test/telegram-menu-regression.test.ts` | U | 2 | `ui` | Regex sobre el texto de la fuente; el contrato real se cubre con K14/notifier. |
 | `test/ui-recovery-regression.test.ts` | U | 4 | `ui` | Regex sobre JSX/CSS; no es evidencia de paridad del backend. |
+| `test/web-bundle-splitting.test.ts` | U | 2 | `ui` | Aserciones de carga diferida; el presupuesto real lo valida scripts/check-web-bundle.mjs en build:web. |
 | `test/web-layout-regression.test.ts` | U | 4 | `ui` | Regex sobre JSX/CSS de layout; se sustituye por visual-smoke. |
 | `test/web-operation-actions.test.ts` | U | 1 | `ui` | Mapeo de payload del navegador; no pertenece al backend. |
 | `test/deployment-cleanup.test.ts` | O | 3 | `descartado` | Prueba un shell script de operaciones; no es un servicio del backend. Se sustituye por verificación operativa/CI. |
@@ -296,7 +298,7 @@ Los 9 archivos U (22 casos) y 3 archivos O (6 casos) de 04-tests.md §2.5 **no s
 
 `test/repository.test.ts` (20 casos, lote L3, destino money-core) prueba el esquema SQLite v31, migraciones e índices. 04-tests.md §2.4 lo marca con reutilización **D** y §6.4 lo excluye de la portabilidad como código: no se reescribe en Go, sino que su garantía se redefine como **verificación de migración de datos** (02-persistence.md §6.5: conteos por tabla, sumas de saldos, hashes de configuración/epoch, snapshots) **+ tests de esquema Postgres**.
 
-Por eso su estado es `descartado` con motivo, pero **no forma parte de los 28 casos “no aplicables al backend”**: es una exclusión adicional que el propio 04-tests.md §6.4 autoriza. En el score de paridad ejecutable se contabiliza como 2,8 % excluido con justificación, no como cobertura perdida.
+Por eso su estado es `descartado` con motivo, pero **no forma parte de los 30 casos “no aplicables al backend”**: es una exclusión adicional que el propio 04-tests.md §6.4 autoriza. En el score de paridad ejecutable se contabiliza como 2,8 % excluido con justificación, no como cobertura perdida.
 
 ## 7. Verificación contra la suite real (2026-11-12)
 
@@ -304,25 +306,25 @@ Esta matriz se contrastó con la ejecución real de la suite, no solo con el doc
 
 | Comprobación | Método | Resultado |
 | --- | --- | --- |
-| Casos totales | `node --import tsx --test --test-reporter=junit test/*.test.ts` | 718 `<testcase>`, exit 0 |
-| Archivos | atributo `file` de cada `<testcase>` | 95 archivos distintos |
+| Casos totales | `node --import tsx --test --test-reporter=junit test/*.test.ts` | 720 `<testcase>`, exit 0 |
+| Archivos | atributo `file` de cada `<testcase>` | 96 archivos distintos |
 | Conteo por archivo | 95 conteos JUnit vs 04-tests.md §2.1–§2.5 | 95/95 coinciden; 0 discrepancias |
-| Llamadas `test()` estáticas | `grep -c '^test(' test/*.test.ts` | 643 (expandidas a 718 por tablas/bucles) |
-| LOC de tests | `wc -l test/*.test.ts` | 15.769 |
+| Llamadas `test()` estáticas | `grep -c '^test(' test/*.test.ts` | 645 (expandidas a 720 por tablas/bucles) |
+| LOC de tests | `wc -l test/*.test.ts` | 15.791 |
 | Dependencias declaradas en §0.1 | grep -l | `new Store` 43, `.inject` 13, `readFileSync` 9, `spawnSync` 1 |
 
-**Metodología:** el reporter `tap` de Node no atribuye el archivo a cada subtest; por eso el conteo por archivo se obtuvo con el reporter `junit` y su atributo `file`. El baseline de referencia se mantiene en 718/95 (04-tests.md §0.1).
+**Metodología:** el reporter `tap` de Node no atribuye el archivo a cada subtest; por eso el conteo por archivo se obtuvo con el reporter `junit` y su atributo `file`. El baseline de referencia es 720/96 (2026-12-12).
 
 ## 8. Discrepancias y observaciones
 
-**Entre 04-tests.md y la suite real: no se detectó ninguna discrepancia de conteo.** Los 95 conteos por archivo coinciden exactamente y las métricas de §0.1 se reprodujeron (718 casos, 95 archivos, 643 llamadas estáticas, 15 769 LOC, 43 archivos con `Store`, 13 con `inject`, 9 con lectura de fuentes y 1 con subproceso).
+**Entre 04-tests.md y la suite real: no se detectó ninguna discrepancia de conteo.** Los 96 conteos por archivo coinciden exactamente y las métricas se reprodujeron (720 casos, 96 archivos, 645 llamadas estáticas, 15.791 LOC, 43 archivos con `Store`, 14 con `inject`, 10 con lectura de fuentes y 1 con subproceso).
 
 Observaciones que no alteran el inventario:
 
 - **Errata menor en 04-tests.md §2.4:** la fila `market-reader-identity` declara la dependencia `fetcn` (por `fetch`). Sin efecto en casos ni clasificación.
-- **`descartado` vs “no aplicables”:** 04-tests.md §0.2 cuenta 28 no aplicables (U+O) y §6.4 excluye además `repository` (20) como código; este documento mantiene ambos hechos separados y explicados (§5 y §6) para que el cuadre 718 sea transparente.
+- **`descartado` vs “no aplicables”:** 04-tests.md §0.2 cuenta 28 no aplicables (U+O) y §6.4 excluye además `repository` (20) como código; este documento mantiene ambos hechos separados y explicados (§5 y §6) para que el cuadre 720 sea transparente.
 - **Entorno medido:** Node v25.9.0 en este workspace, aunque `package.json` declara `>=24.22.1 <25`. No afecta al inventario, pero conviene fijar la versión exacta de Node en el job de CI que regenere la matriz.
-- **Documentos públicos desactualizados:** `docs/VERIFICATION.md` y el README declaraban 118 tests; la evidencia de release de 2026-11-02 hablaba de 89 archivos. El baseline correcto es 718/95 (04-tests.md §0.1). La corrección de esos documentos es parte de L0 y queda fuera del alcance de esta matriz.
+- **Documentos públicos desactualizados:** `docs/VERIFICATION.md` y el README declaraban 118 tests; la evidencia de release de 2026-11-02 hablaba de 89 archivos. 04-tests.md §0.1 documenta el baseline original de 718/95; el inventario actual es 720/96. La corrección de esos documentos es parte de L0 y queda fuera del alcance de esta matriz.
 
 ## 9. Cómo cambiar la clasificación (guardrail)
 
@@ -333,4 +335,4 @@ Observaciones que no alteran el inventario:
 
 ---
 
-*Generado por `parity/tools/build-manifest.ts` v1 · esquema `qvaapply.parity/v1` · oráculo TypeScript @ 02bb5afc04b5eb95f5ac3996ef7634dedf073d02 · `sha256:a73d0b0d5c9b77107f7724f243df28fef3cac83b559cfcba2d53b3001128cffa` · baseline 2026-11-12.*
+*Generado por `parity/tools/build-manifest.ts` v1 · esquema `qvaapply.parity/v1` · oráculo TypeScript @ 02bb5afc04b5eb95f5ac3996ef7634dedf073d02 · `sha256:a73d0b0d5c9b77107f7724f243df28fef3cac83b559cfcba2d53b3001128cffa` · baseline 2026-12-12.*

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, CircleCheck, RotateCw, ShieldAlert } from "lucide-react";
 import { Empty, Panel, Skeleton } from "../components/common.jsx";
-import { Button, Field, Select, Textarea } from "../components/ui.jsx";
+import { Button, Field, Textarea } from "../components/ui.jsx";
+import { Select } from "../components/select.jsx";
 import { Badge } from "../components/ui/badge.tsx";
 import { Checkbox } from "../components/ui/checkbox.tsx";
 import {

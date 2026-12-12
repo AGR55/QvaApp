@@ -30,14 +30,6 @@ import {
 import { Skeleton, ViewLoading } from "./components/common.jsx";
 import { Button, IconButton } from "./components/ui.jsx";
 import { readDashboardBootstrap } from "./lib/dashboard-bootstrap.js";
-import {
-  Sheet,
-  SheetClose,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
-} from "./components/ui/sheet.tsx";
 import { money } from "./lib/format.js";
 import { useDashboard } from "./hooks/use-dashboard.js";
 import { Cockpit } from "./features/cockpit.jsx";
@@ -99,6 +91,11 @@ const CooperativeNetwork = lazy(() =>
     default: module.CooperativeNetwork,
   })),
 );
+const MobileNav = lazy(() =>
+  import("./components/mobile-nav.jsx").then((module) => ({
+    default: module.MobileNav,
+  })),
+);
 const navigationGroups = [
   {
     label: "Operar",
@@ -139,6 +136,11 @@ function App() {
   const seenNoticeIdsRef = useRef(new Set());
   const [theme, setTheme] = useState(() => getInitialTheme());
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [mobileNavMounted, setMobileNavMounted] = useState(false);
+  const openMobileNav = useCallback(() => {
+    setMobileNavMounted(true);
+    setMobileNavOpen(true);
+  }, []);
   const { data, status, resources, online, refresh } = useDashboard(
     setMarket,
     initialBootstrap?.dashboard,
@@ -310,57 +312,29 @@ function App() {
       </aside>
       <main className="main-area" id="main-content" tabIndex="-1">
         <header className="topbar">
-          <Sheet open={mobileNavOpen} onOpenChange={setMobileNavOpen}>
-            <SheetTrigger asChild>
-              <IconButton
-                variant="ghost"
-                className="mobile-nav-trigger"
-                aria-label="Abrir navegación"
-                title="Abrir navegación"
-              >
-                <Menu aria-hidden="true" />
-                <span className="sr-only">Secciones</span>
-              </IconButton>
-            </SheetTrigger>
-            <SheetContent
-              side="left"
-              showCloseButton={false}
-              className="mobile-nav-panel"
-              aria-label="Navegación principal"
-            >
-              <SheetHeader className="mobile-nav-heading">
-                <SheetTitle><Brand className="mobile-brand" /><span className="sr-only"> · Secciones</span></SheetTitle>
-                <SheetClose asChild>
-                  <IconButton
-                    variant="ghost"
-                    aria-label="Cerrar menú"
-                    title="Cerrar menú"
-                  >
-                    <X aria-hidden="true" />
-                  </IconButton>
-                </SheetClose>
-              </SheetHeader>
-              <nav id="mobile-navigation" aria-label="Secciones">
-                {navigationGroups.map((group) => (
-                  <div key={group.label} className="mobile-nav-group">
-                    <p className="nav-group-label">{group.label}</p>
-                    {group.items.map(([key, text, Icon]) => (
-                      <Button
-                        key={key}
-                        variant="ghost"
-                        className={view === key ? "active" : ""}
-                        aria-current={view === key ? "page" : undefined}
-                        onClick={() => navigate(key)}
-                      >
-                        <Icon data-icon="inline-start" aria-hidden="true" />
-                        <span>{text}</span>
-                      </Button>
-                    ))}
-                  </div>
-                ))}
-              </nav>
-            </SheetContent>
-          </Sheet>
+          <IconButton
+            variant="ghost"
+            className="mobile-nav-trigger"
+            aria-label="Abrir navegación"
+            title="Abrir navegación"
+            aria-expanded={mobileNavOpen}
+            aria-controls="mobile-navigation"
+            onClick={openMobileNav}
+          >
+            <Menu aria-hidden="true" />
+            <span className="sr-only">Secciones</span>
+          </IconButton>
+          {mobileNavMounted ? (
+            <Suspense fallback={null}>
+              <MobileNav
+                open={mobileNavOpen}
+                onOpenChange={setMobileNavOpen}
+                groups={navigationGroups}
+                view={view}
+                onNavigate={navigate}
+              />
+            </Suspense>
+          ) : null}
           <div
             className="header-metrics"
             role="region"

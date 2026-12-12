@@ -24,6 +24,21 @@ export default defineConfig({
           asset.names?.some((name) => name.endsWith(".css"))
             ? "app.css"
             : "[name]-[hash][extname]",
+        manualChunks(id) {
+          if (!id.includes("/node_modules/")) return undefined;
+          const rest = id.slice(id.lastIndexOf("/node_modules/") + "/node_modules/".length);
+          const [first = "", second = ""] = rest.split("/");
+          const pkg = first.startsWith("@") ? `${first}/${second}` : first;
+          if (pkg === "react" || pkg === "react-dom" || pkg === "scheduler") return "vendor-react";
+          return undefined;
+        },
+      },
+      // Los componentes shadcn declaran `React.forwardRef(...)` en el nivel
+      // superior. Sin esta marca Rollup los trata como efectos secundarios y
+      // arrastra Radix Select (y floating-ui) al entry aunque nadie lo use.
+      treeshake: {
+        moduleSideEffects: (id) =>
+          !id.includes("/web/components/ui/") && !id.endsWith("/web/components/ui.jsx"),
       },
     },
   },

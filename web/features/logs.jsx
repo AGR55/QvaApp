@@ -17,7 +17,8 @@ import {
   ListFilter,
 } from "lucide-react";
 import { Empty, ViewHead } from "../components/common.jsx";
-import { Badge, Button, Field, Input, Select } from "../components/ui.jsx";
+import { Badge, Button, Field, Input } from "../components/ui.jsx";
+import { Select } from "../components/select.jsx";
 import {
   Card,
   CardAction,
