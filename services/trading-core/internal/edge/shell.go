@@ -1,6 +1,7 @@
 package edge
 
 import (
+	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -82,10 +83,115 @@ func (h *shellHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *shellHandler) serveAsset(w http.ResponseWriter, r *http.Request, rel string) {
 	w.Header().Set("Cache-Control", cacheControlFor(rel))
+	if compressibleAsset(rel) {
+		// Vary también en la respuesta sin comprimir: una caché intermedia no
+		// debe reutilizar la variante equivocada entre navegadores.
+		w.Header().Add("Vary", "Accept-Encoding")
+		if h.servePrecompressed(w, r, rel) {
+			return
+		}
+	}
 	asset := r.Clone(r.Context())
 	asset.URL.Path = "/" + rel
 	asset.URL.RawPath = ""
 	h.files.ServeHTTP(w, asset)
+}
+
+// servePrecompressed sirve el `.br`/`.gz` generado por el build cuando el
+// cliente lo acepta. El edge usa http.FileServer, que no negocia estas
+// variantes; sin esto la producción descarga el JS/CSS sin comprimir.
+func (h *shellHandler) servePrecompressed(w http.ResponseWriter, r *http.Request, rel string) bool {
+	encoding := preferredEncoding(r.Header.Get("Accept-Encoding"))
+	if encoding == "" {
+		return false
+	}
+	suffix := ".br"
+	if encoding == "gzip" {
+		suffix = ".gz"
+	}
+	name := filepath.Join(h.staticDir, filepath.FromSlash(rel)) + suffix
+	info, err := os.Stat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	contentType := mime.TypeByExtension(path.Ext(rel))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Encoding", encoding)
+	// ServeContent omite Content-Length cuando hay Content-Encoding. Aquí la
+	// codificación es real y el archivo es inmutable: fijarlo evita chunked y
+	// deja un HEAD correcto.
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	http.ServeContent(w, r, path.Base(rel), info.ModTime(), file)
+	return true
+}
+
+func compressibleAsset(rel string) bool {
+	switch path.Ext(rel) {
+	case ".js", ".css", ".json", ".svg", ".txt", ".html":
+		return true
+	}
+	return false
+}
+
+// preferredEncoding aplica q-values de Accept-Encoding. En empate gana br.
+func preferredEncoding(header string) string {
+	values := make(map[string]float64)
+	var wildcard float64
+	var hasWildcard bool
+	for _, entry := range strings.Split(header, ",") {
+		fields := strings.Split(strings.TrimSpace(strings.ToLower(entry)), ";")
+		name := strings.TrimSpace(fields[0])
+		if name == "" {
+			continue
+		}
+		quality := 1.0
+		for _, parameter := range fields[1:] {
+			parameter = strings.TrimSpace(parameter)
+			if !strings.HasPrefix(parameter, "q=") {
+				continue
+			}
+			parsed, err := strconv.ParseFloat(strings.TrimSpace(parameter[2:]), 64)
+			if err != nil || parsed < 0 || parsed > 1 {
+				quality = 0
+				break
+			}
+			quality = parsed
+		}
+		if _, exists := values[name]; exists {
+			continue
+		}
+		if name == "*" {
+			wildcard, hasWildcard = quality, true
+			continue
+		}
+		values[name] = quality
+	}
+	quality := func(name string) float64 {
+		if value, ok := values[name]; ok {
+			return value
+		}
+		if hasWildcard {
+			return wildcard
+		}
+		return 0
+	}
+	br, gzip := quality("br"), quality("gzip")
+	switch {
+	case br > 0 && br >= gzip:
+		return "br"
+	case gzip > 0:
+		return "gzip"
+	default:
+		return ""
+	}
 }
 
 func writeShellHTML(w http.ResponseWriter, r *http.Request) {
