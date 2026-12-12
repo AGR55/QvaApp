@@ -49,7 +49,8 @@ func (repository *OfferExclusionRepository) ExcludeOffer(
 	_, err = repository.pool.Exec(ctx, `
 		INSERT INTO shadow.runtime_settings (key, value, updated_at)
 		VALUES ($1, $2::jsonb, $3)
-		ON CONFLICT (key) DO NOTHING`,
+		ON CONFLICT (key) DO UPDATE
+		SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
 		offerExclusionPrefix+offerUUID, string(payload), now)
 	return err
 }
@@ -100,18 +101,16 @@ func (repository *OfferExclusionRepository) ExcludedOffers(
 		return nil, errors.New("offer exclusions: repositorio sin pool")
 	}
 	// Una oferta fija puede reabrir tras una cancelación remota. Pasado el TTL
-	// se elimina la exclusión para que hunter y core vuelvan a evaluarla.
-	if _, err := repository.pool.Exec(ctx, `
-		DELETE FROM shadow.runtime_settings
-		WHERE key LIKE $1
-		  AND value->>'source' = 'remote_cancel'
-		  AND COALESCE((value->>'created_at')::bigint, 0) < $2`,
-		offerExclusionPrefix+"%", nowMS-remoteCancelExclusionTTL.Milliseconds()); err != nil {
-		return nil, err
-	}
+	// se ignora la exclusión, pero la fila se conserva para que el backfill no
+	// la vuelva a convertir en permanente. Una nueva cancelación la refresca.
 	rows, err := repository.pool.Query(ctx, `
 		SELECT key FROM shadow.runtime_settings
-		WHERE key LIKE $1`, offerExclusionPrefix+"%")
+		WHERE key LIKE $1
+		  AND NOT (
+		    value->>'source' = 'remote_cancel'
+		    AND COALESCE((value->>'created_at')::bigint, 0) < $2
+		  )`,
+		offerExclusionPrefix+"%", nowMS-remoteCancelExclusionTTL.Milliseconds())
 	if err != nil {
 		return nil, err
 	}

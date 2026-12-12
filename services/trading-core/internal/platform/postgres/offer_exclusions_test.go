@@ -75,8 +75,22 @@ func TestExcludedOffersExpiraSoloRemoteCancel(t *testing.T) {
 		"excluded_offer:"+stale).Scan(&staleExists); err != nil {
 		t.Fatal(err)
 	}
-	if staleExists {
-		t.Fatal("la exclusión remota vieja debe eliminarse")
+	if !staleExists {
+		t.Fatal("la exclusión remota vieja debe conservarse como marcador")
+	}
+	if err := repository.ExcludeOffer(ctx, stale, "remote_cancel", now); err != nil {
+		t.Fatal(err)
+	}
+	excluded, err = repository.ExcludedOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	present = map[string]bool{}
+	for _, uuid := range excluded {
+		present[uuid] = true
+	}
+	if !present[stale] {
+		t.Fatal("una nueva cancelación remota debe refrescar la exclusión")
 	}
 }
 
