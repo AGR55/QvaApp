@@ -478,6 +478,7 @@ func run(logger *slog.Logger) error {
 		service.fastClient = &http.Client{Timeout: 250 * time.Millisecond}
 	}
 	service.exclusions = postgres.NewOfferExclusionRepository(pool)
+	service.retention = postgres.NewRetentionRepository(pool)
 	service.refreshExclusions(ctx)
 	go service.exclusionLoop(ctx)
 	// Sin configuración runtime el planificador conserva el intervalo de la
@@ -509,6 +510,7 @@ func run(logger *slog.Logger) error {
 		logger.Info("camino directo hunter → core habilitado", "url", cfg.CoreIngestURL)
 	}
 	go service.replaySpool(ctx)
+	go service.retentionLoop(ctx)
 	service.startStream(ctx, logger)
 
 	logger.Info("hunter iniciado", "port", cfg.Port, "poll_ms", cfg.PollMS, "config", cfg.ConfigFile)
@@ -585,6 +587,7 @@ type service struct {
 	spool     *durableSpool
 
 	exclusions   *postgres.OfferExclusionRepository
+	retention    *postgres.RetentionRepository
 	excludedMu   sync.RWMutex
 	excluded     map[string]struct{}
 	excludedSeen int64
@@ -1439,12 +1442,62 @@ func (service *service) persistBatch(ctx context.Context, results []*pollResult)
 	}
 	service.events.Add(eventsInserted)
 	service.persistBatches.Add(1)
-	if service.persistBatches.Load()%600 == 0 {
-		cutoff := time.Now().Add(-24 * time.Hour).Unix()
-		_, _ = service.pool.Exec(ctx, `DELETE FROM shadow.hunter_candidates WHERE observed_at < $1`, cutoff)
-		_, _ = service.pool.Exec(ctx, `DELETE FROM shadow.hunter_polls WHERE polled_at < $1`, cutoff)
-	}
 	return nil
+}
+
+const (
+	retentionInterval   = 10 * time.Minute
+	retentionShortAge   = 24 * time.Hour
+	retentionEventAge   = 30 * 24 * time.Hour
+	retentionBatchSize  = 1000
+	retentionRunTimeout = 2 * time.Minute
+)
+
+// retentionLoop mantiene acotadas las tablas históricas. Corre aparte del
+// batchLoop para que un DELETE grande no retrase la persistencia SSE.
+func (service *service) retentionLoop(ctx context.Context) {
+	go service.runRetention(ctx)
+	ticker := time.NewTicker(retentionInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			service.runRetention(ctx)
+		}
+	}
+}
+
+func (service *service) runRetention(ctx context.Context) {
+	if service.retention == nil {
+		return
+	}
+	retentionCtx, cancel := context.WithTimeout(ctx, retentionRunTimeout)
+	defer cancel()
+	now := time.Now()
+	if deleted, err := service.retention.DeleteProcessedHunterEvents(
+		retentionCtx, now.Add(-retentionEventAge).UnixMilli(), retentionBatchSize,
+	); err != nil {
+		service.logger.Warn("retención de hunter_events falló", "error", err)
+	} else if deleted > 0 {
+		service.logger.Info("hunter_events antiguos eliminados", "rows", deleted)
+	}
+	shortCutoff := now.Add(-retentionShortAge).Unix()
+	if deleted, err := service.retention.DeleteHunterCandidatesBefore(
+		retentionCtx, shortCutoff, retentionBatchSize,
+	); err != nil {
+		service.logger.Warn("retención de hunter_candidates falló", "error", err)
+	} else if deleted > 0 {
+		service.logger.Info("hunter_candidates antiguos eliminados", "rows", deleted)
+	}
+	if deleted, err := service.retention.DeleteHunterPollsBefore(
+		retentionCtx, shortCutoff, retentionBatchSize,
+	); err != nil {
+		service.logger.Warn("retención de hunter_polls falló", "error", err)
+	} else if deleted > 0 {
+		service.logger.Info("hunter_polls antiguos eliminados", "rows", deleted)
+	}
 }
 
 func (service *service) feed(w http.ResponseWriter, r *http.Request) {

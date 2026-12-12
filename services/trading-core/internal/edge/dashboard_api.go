@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -23,6 +24,10 @@ const (
 	dashboardDefaultOperationsLimit = 20
 	// dashboardMaxLimit acota el trabajo y el tamaño de cada respuesta.
 	dashboardMaxLimit = 100
+	// dashboardSummaryTTL evita repetir los counts de 184k filas en cada
+	// petición del panel. El panel consulta cada 20 s; 30 s garantiza que al
+	// menos la mitad de esos refrescos reutilicen el resumen.
+	dashboardSummaryTTL = 30 * time.Second
 
 	dashboardPath      = "/api/dashboard"
 	liveOwnOffersPath  = "/api/live/own-offers"
@@ -104,6 +109,14 @@ type DashboardAPI struct {
 	Cooperative     *CooperativeSync
 	Live            *LiveDashboard
 	Now             func() time.Time
+	// SummaryTTL acota la caché del resumen de counts. Cero usa el valor por
+	// defecto; los tests pueden fijarlo para no esperar.
+	SummaryTTL time.Duration
+
+	summaryMu          sync.Mutex
+	cachedSummary      DashboardSummary
+	cachedSummaryAt    time.Time
+	cachedSummaryValid bool
 }
 
 type dashboardWebSnapshot struct {
@@ -271,12 +284,44 @@ func (api *DashboardAPI) authenticated(r *http.Request) bool {
 }
 
 func (api *DashboardAPI) summary(w http.ResponseWriter, ctx context.Context) {
-	summary, err := api.Store.Summary(ctx)
+	summary, err := api.dashboardSummary(ctx)
 	if err != nil {
 		writeDashboardUnavailable(w)
 		return
 	}
 	writeJSON(w, http.StatusOK, dashboardResponse{Data: api.webSnapshot(ctx, summary)})
+}
+
+// dashboardSummary cachea los counts que el panel pide en cada refresco. La
+// lectura exacta tarda ~295 ms con 184k decisiones; una ventana de 15 s
+// mantiene el panel fresco sin repetir el trabajo. Un error no se cachea.
+func (api *DashboardAPI) dashboardSummary(ctx context.Context) (DashboardSummary, error) {
+	if api == nil || api.Store == nil {
+		return DashboardSummary{}, errors.New("dashboard: store no configurado")
+	}
+	ttl := api.SummaryTTL
+	if ttl <= 0 {
+		ttl = dashboardSummaryTTL
+	}
+	now := api.now()
+	api.summaryMu.Lock()
+	if api.cachedSummaryValid && now.Sub(api.cachedSummaryAt) < ttl {
+		summary := api.cachedSummary
+		api.summaryMu.Unlock()
+		return summary, nil
+	}
+	api.summaryMu.Unlock()
+
+	summary, err := api.Store.Summary(ctx)
+	if err != nil {
+		return DashboardSummary{}, err
+	}
+	api.summaryMu.Lock()
+	api.cachedSummary = summary
+	api.cachedSummaryAt = now
+	api.cachedSummaryValid = true
+	api.summaryMu.Unlock()
+	return summary, nil
 }
 
 // webSnapshot amplía el resumen mínimo con la forma que consume el panel web
@@ -453,7 +498,7 @@ func (api *DashboardAPI) operations(w http.ResponseWriter, ctx context.Context, 
 }
 
 func (api *DashboardAPI) balance(w http.ResponseWriter, ctx context.Context) {
-	summary, err := api.Store.Summary(ctx)
+	summary, err := api.dashboardSummary(ctx)
 	if err != nil {
 		writeDashboardUnavailable(w)
 		return

@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -190,6 +191,47 @@ func TestDashboardAPIServesAuthenticatedData(t *testing.T) {
 		if len(recorder.Result().Cookies()) != 0 {
 			t.Fatal("la API del dashboard no debe emitir cookies")
 		}
+	}
+}
+
+func TestDashboardSummaryCache(t *testing.T) {
+	api, store, cookie, now := newDashboardTestAPI(t)
+	api.SummaryTTL = 10 * time.Second
+	ctx := context.Background()
+
+	first, err := api.dashboardSummary(ctx)
+	if err != nil || store.summaryCalls != 1 {
+		t.Fatalf("primera lectura: calls=%d err=%v", store.summaryCalls, err)
+	}
+	second, err := api.dashboardSummary(ctx)
+	if err != nil || store.summaryCalls != 1 || first != second {
+		t.Fatalf("caché: calls=%d first=%+v second=%+v err=%v", store.summaryCalls, first, second, err)
+	}
+
+	api.Now = func() time.Time { return now.Add(11 * time.Second) }
+	if _, err := api.dashboardSummary(ctx); err != nil || store.summaryCalls != 2 {
+		t.Fatalf("tras TTL: calls=%d err=%v", store.summaryCalls, err)
+	}
+
+	store.err = errors.New("boom")
+	api.Now = func() time.Time { return now.Add(22 * time.Second) }
+	if _, err := api.dashboardSummary(ctx); err == nil {
+		t.Fatal("se esperaba el error del store")
+	}
+	if store.summaryCalls != 3 {
+		t.Fatalf("el error se cacheó: calls=%d", store.summaryCalls)
+	}
+
+	// Las dos rutas que leen el summary reutilizan la misma entrada.
+	api.Now = func() time.Time { return now.Add(23 * time.Second) }
+	store.err = nil
+	dashboard := dashboardDo(api, http.MethodGet, dashboardPath, cookie)
+	balance := dashboardDo(api, http.MethodGet, liveBalancePath, cookie)
+	if dashboard.Code != http.StatusOK || balance.Code != http.StatusOK {
+		t.Fatalf("rutas: dashboard=%d balance=%d", dashboard.Code, balance.Code)
+	}
+	if store.summaryCalls != 4 {
+		t.Fatalf("dashboard+balance debían compartir caché: calls=%d", store.summaryCalls)
 	}
 }
 

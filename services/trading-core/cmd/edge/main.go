@@ -235,6 +235,7 @@ func run(logger *slog.Logger) error {
 				qvapayWebhook.Store = feedStore
 				qvapayWebhook.ForwardStore = feedStore
 				go qvapayWebhook.RunForwarder(ctx)
+				go runFeedRetention(ctx, logger, postgres.NewRetentionRepository(writePool))
 			}
 			if (cfg.MutationsLive || cfg.LiveDashboard) && cfg.QvaToken != "" && cfg.EncryptionKey != "" {
 				vaultClient, err := vault.New(cfg.EncryptionKey)

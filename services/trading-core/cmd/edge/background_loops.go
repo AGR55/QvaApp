@@ -15,6 +15,50 @@ import (
 	"github.com/AGR55/QvaApp/services/trading-core/internal/runtimeconfig"
 )
 
+const (
+	feedRetentionInterval = 10 * time.Minute
+	feedRetentionAge      = 30 * 24 * time.Hour
+	feedRetentionBatch    = 1000
+	feedRetentionTimeout  = 2 * time.Minute
+)
+
+// runFeedRetention acota shadow.qvapay_feed_events y su outbox. Nunca borra un
+// evento con un reenvío pendiente; el outbox entregado cae por ON DELETE
+// CASCADE cuando se borra el evento.
+func runFeedRetention(
+	ctx context.Context,
+	logger *slog.Logger,
+	repository *postgres.RetentionRepository,
+) {
+	if repository == nil {
+		return
+	}
+	run := func() {
+		retentionCtx, cancel := context.WithTimeout(ctx, feedRetentionTimeout)
+		defer cancel()
+		deleted, err := repository.DeleteFeedEvents(
+			retentionCtx, time.Now().Add(-feedRetentionAge).UnixMilli(), feedRetentionBatch)
+		if err != nil {
+			logger.Warn("retención del feed QvaPay falló", "error", err)
+			return
+		}
+		if deleted > 0 {
+			logger.Info("eventos de feed QvaPay antiguos eliminados", "rows", deleted)
+		}
+	}
+	go run()
+	ticker := time.NewTicker(feedRetentionInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			run()
+		}
+	}
+}
+
 // runOfferRefresh mantiene frescas las ofertas propias, igual que el scheduler
 // de TS: una edición como máximo cada spacing y solo cuando la oferta superó
 // el intervalo configurado.
