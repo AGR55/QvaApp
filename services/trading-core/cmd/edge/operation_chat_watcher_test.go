@@ -303,6 +303,31 @@ func TestWatcherNoTocaOfertaFlexibleSinOrden(t *testing.T) {
 	}
 }
 
+func TestWatcherReflejaCancelacionRemota(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offer = qvapay.Offer{Status: "cancelled", User: json.RawMessage(`{"uuid":"peer"}`)}
+	operation := fixture.operation("applied")
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("no debe repetir la mutación: calls=%d", fixture.mutations.calls)
+	}
+	if fixture.localOps.state != "cancelled" {
+		t.Fatalf("estado local = %q, quiero cancelled", fixture.localOps.state)
+	}
+	if fixture.exclusions.calls != 1 {
+		t.Fatalf("exclusiones = %d, quiero 1", fixture.exclusions.calls)
+	}
+	if got := fixture.chat.count(chatRemoteCancelled); got != 1 {
+		t.Fatalf("aviso de cancelación remota = %d", got)
+	}
+	if !fixture.recorder.has("chat_remote_cancelled") {
+		t.Fatalf("faltó auditoría: %v", fixture.recorder.actions)
+	}
+}
+
 func TestWatcherStartNoticeIsSentOnce(t *testing.T) {
 	fixture := newChatWatcherFixture(t)
 	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}
@@ -563,7 +588,7 @@ func TestWatcherResuelveContraparteDesdeLaOferta(t *testing.T) {
 
 func TestWatcherNoCancelaSiQvaPayNoEstaEnProcessing(t *testing.T) {
 	fixture := newChatWatcherFixture(t)
-	fixture.reader.offer = qvapay.Offer{Status: "open", User: json.RawMessage(`{"uuid":"peer"}`)}
+	fixture.reader.offer = qvapay.Offer{Status: "revision", User: json.RawMessage(`{"uuid":"peer"}`)}
 	operation := fixture.operation("applied")
 	fixture.chat.messages = []qvapay.ChatMessage{{
 		ID: "m-1", PeerID: "peer", CreatedAt: fixture.now.Add(-time.Minute).UnixMilli(),

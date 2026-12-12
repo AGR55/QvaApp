@@ -39,6 +39,7 @@ const (
 	chatPaymentBuyerText  = "Pago marcado. Revisa la recepción y, tras confirmarla, libera el saldo."
 	chatRatingText        = "Operación completada. Recuerde valorar el servicio. ¡Gracias!"
 	chatCancelConfirmed   = "Entendido. La operación fue cancelada."
+	chatRemoteCancelled   = "La operación ya no está activa; quedó cancelada. Gracias por avisar."
 	chatCancelRefused     = "No puedo cancelar automáticamente esta operación porque el pago ya fue marcado o el estado no lo permite. Revisa la operación en QvaPay."
 )
 
@@ -240,6 +241,29 @@ func (watcher *operationChatWatcher) watchOperation(
 
 	completed := operation.State == "completed" || status == "completed"
 	paid := operation.State == "paid" || status == "paid" || completed
+
+	// Si QvaPay ya cerró o reabrió la oferta, la operación dejó de estar
+	// activa. Se refleja localmente sin repetir la mutación remota.
+	if operation.OfferType == "sell" &&
+		(status == "cancelled" || status == "canceled" || status == "open") &&
+		(operation.State == "applied" || operation.State == "acknowledged") {
+		if watcher.localOps != nil {
+			_ = watcher.localOps.SetState(ctx, operation.UUID, "cancelled", nowMS)
+		}
+		if watcher.exclusions != nil {
+			_ = watcher.exclusions.ExcludeOffer(ctx, operation.UUID, "chat_remote_cancelled", nowMS)
+		}
+		_ = watcher.states.ConfirmChatCancel(ctx, operation.UUID, nowMS)
+		if state.CancelReplyAt == 0 {
+			if err := watcher.send(ctx, operation, order, chatRemoteCancelled); err != nil {
+				return nil
+			}
+			_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
+		}
+		watcher.record(ctx, "chat_remote_cancelled", operation.UUID, status, "QvaPay ya no mantiene la operación activa")
+		watcher.advance(ctx, operation.UUID, messages, nowMS)
+		return nil
+	}
 
 	if state.StartNoticeAt == 0 &&
 		(operation.State == "applied" || operation.State == "acknowledged") {
