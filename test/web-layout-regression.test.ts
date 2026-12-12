@@ -66,11 +66,12 @@ test("la fuente de mercado permite alternar polling y tiempo real sin exponer se
   assert.match(styles, /\.market-webhook-setup/);
 });
 
-test("la red cooperativa usa una tabla compacta y mantiene acciones por mercado", () => {
-  assert.match(cooperativeNetworkSource, /<table className="network-contribution-table">/);
-  assert.match(cooperativeNetworkSource, /<th scope="col">Fiat aportado<\/th>/);
+test("la red cooperativa usa tarjetas compactas y mantiene acciones por mercado", () => {
+  assert.match(cooperativeNetworkSource, /<Card className=\{`network-market-card/);
+  assert.match(cooperativeNetworkSource, /className="network-market-terms"/);
   assert.match(cooperativeNetworkSource, /form=\{formId\}/);
-  assert.match(cooperativeNetworkSource, /data-label="Acciones"/);
-  assert.match(styles, /\.network-contribution-table\s*\{/);
-  assert.match(styles, /@media \(max-width: 700px\)[\s\S]*\.network-contribution-table thead\s*\{[^}]*display:\s*none/s);
+  assert.match(cooperativeNetworkSource, /className="network-market-actions"/);
+  assert.match(styles, /\.network-market-card\s*\{/);
+  assert.match(styles, /\.network-market-card-body\s*\{/);
+  assert.match(styles, /\.network-market-actions\s*\{/);
 });
