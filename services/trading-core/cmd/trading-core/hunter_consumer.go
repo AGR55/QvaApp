@@ -1562,7 +1562,7 @@ func (consumer *hunterConsumer) refreshExclusions(ctx context.Context) {
 	if consumer == nil || consumer.exclusions == nil {
 		return
 	}
-	offers, err := consumer.exclusions.ExcludedOffers(ctx)
+	offers, err := consumer.exclusions.ExcludedOffers(ctx, postgres.NowMS())
 	if err != nil {
 		if consumer.logger != nil {
 			consumer.logger.Warn("no se pudieron refrescar las ofertas excluidas", "error", err)

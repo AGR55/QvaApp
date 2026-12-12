@@ -809,7 +809,7 @@ func (service *service) refreshExclusions(ctx context.Context) {
 	if service == nil || service.exclusions == nil {
 		return
 	}
-	offers, err := service.exclusions.ExcludedOffers(ctx)
+	offers, err := service.exclusions.ExcludedOffers(ctx, postgres.NowMS())
 	if err != nil {
 		if service.logger != nil {
 			service.logger.Warn("no se pudieron refrescar las ofertas excluidas", "error", err)

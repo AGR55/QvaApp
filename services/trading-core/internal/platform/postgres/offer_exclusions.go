@@ -5,11 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const offerExclusionPrefix = "excluded_offer:"
+
+// remoteCancelExclusionTTL evita bloquear para siempre una oferta fija que
+// QvaPay canceló y volvió a abrir. Las cancelaciones manuales del propietario
+// y las del propio bot se conservan sin caducidad.
+const remoteCancelExclusionTTL = 6 * time.Hour
 
 // OfferExclusionRepository conserva las ofertas que el propietario canceló
 // manualmente. Se guardan en runtime_settings para que hunter, core y edge
@@ -88,9 +94,20 @@ func (repository *OfferExclusionRepository) IsOfferExcluded(
 
 func (repository *OfferExclusionRepository) ExcludedOffers(
 	ctx context.Context,
+	nowMS int64,
 ) ([]string, error) {
 	if repository == nil || repository.pool == nil {
 		return nil, errors.New("offer exclusions: repositorio sin pool")
+	}
+	// Una oferta fija puede reabrir tras una cancelación remota. Pasado el TTL
+	// se elimina la exclusión para que hunter y core vuelvan a evaluarla.
+	if _, err := repository.pool.Exec(ctx, `
+		DELETE FROM shadow.runtime_settings
+		WHERE key LIKE $1
+		  AND value->>'source' = 'remote_cancel'
+		  AND COALESCE((value->>'created_at')::bigint, 0) < $2`,
+		offerExclusionPrefix+"%", nowMS-remoteCancelExclusionTTL.Milliseconds()); err != nil {
+		return nil, err
 	}
 	rows, err := repository.pool.Query(ctx, `
 		SELECT key FROM shadow.runtime_settings

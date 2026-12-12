@@ -2,8 +2,10 @@ package postgres_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -24,6 +26,58 @@ func shadowOnlySetup(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestExcludedOffersExpiraSoloRemoteCancel(t *testing.T) {
+	pool := shadowOnlySetup(t)
+	ctx := context.Background()
+	repository := postgres.NewOfferExclusionRepository(pool)
+	now := time.Now().UnixMilli()
+	fresh := fmt.Sprintf("remote-fresh-%d", now)
+	stale := fmt.Sprintf("remote-stale-%d", now)
+	manual := fmt.Sprintf("manual-stale-%d", now)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.runtime_settings WHERE key LIKE 'excluded_offer:%' AND key = ANY($1)`,
+			[]string{"excluded_offer:" + fresh, "excluded_offer:" + stale, "excluded_offer:" + manual})
+	})
+	insert := func(uuid, source string, createdAt int64) {
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO shadow.runtime_settings (key, value, updated_at)
+			VALUES ($1, jsonb_build_object('source', $2::text, 'created_at', $3::bigint), $4)
+			ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at`,
+			"excluded_offer:"+uuid, source, createdAt, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert(fresh, "remote_cancel", now)
+	insert(stale, "remote_cancel", now-(7*time.Hour).Milliseconds())
+	insert(manual, "manual_cancel", now-(7*time.Hour).Milliseconds())
+
+	excluded, err := repository.ExcludedOffers(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	present := map[string]bool{}
+	for _, uuid := range excluded {
+		present[uuid] = true
+	}
+	if !present[fresh] {
+		t.Fatal("una cancelación remota reciente debe seguir excluida")
+	}
+	if present[stale] {
+		t.Fatal("una cancelación remota vieja no debe bloquear la oferta")
+	}
+	if !present[manual] {
+		t.Fatal("una cancelación manual no debe caducar")
+	}
+	var staleExists bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM shadow.runtime_settings WHERE key = $1)`,
+		"excluded_offer:"+stale).Scan(&staleExists); err != nil {
+		t.Fatal(err)
+	}
+	if staleExists {
+		t.Fatal("la exclusión remota vieja debe eliminarse")
+	}
 }
 
 func TestBackfillCancelledExcluyeOperacionesCanceladas(t *testing.T) {
