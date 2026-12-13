@@ -1184,9 +1184,9 @@ func toggleValue(enabled bool) string {
 	return "on"
 }
 
-// offerStats calcula la mediana y el número de ofertas abiertas por lado. Es
-// la foto actual del mercado; los promedios de QvaPay son de operaciones ya
-// completadas y no describen la presión de compra/venta de ahora.
+// offerStats calcula la mediana y el número de ofertas de la página viva. Es
+// una muestra corta; marketReferenceMedian prefiere la mediana oficial de
+// QvaPay, que abarca toda la ventana, y usa esto solo como respaldo.
 func offerStats(dashboard map[string]any, coin string) (int, int, float64, float64) {
 	market := asMap(asMap(dashboard["market"])[coin])
 	offers := asList(market["offers"])
@@ -1224,24 +1224,25 @@ func offerSideStats(
 	liveCount int,
 	liveMedian float64,
 ) (float64, string) {
-	median := liveMedian
 	countKey, medianKey, averageKey := "countBuy", "medianBuy", "averageBuy"
 	if side == "sell" {
 		countKey, medianKey, averageKey = "countSell", "medianSell", "averageSell"
 	}
+	// La muestra viva del panel es una sola página. La mediana oficial cubre
+	// toda la ventana y es la referencia fiable; la viva queda como respaldo.
+	median := asFloat(average[medianKey])
 	if median <= 0 {
-		median = asFloat(average[medianKey])
+		median = liveMedian
 	}
 	if median <= 0 {
 		median = asFloat(average[averageKey])
 	}
-	label := fmt.Sprintf("%d ofertas", liveCount)
-	if liveCount == 0 {
-		if completed := asFloat(average[countKey]); completed > 0 {
-			label = fmt.Sprintf("%.0f ops", completed)
-		} else {
-			label = "sin ofertas"
-		}
+	count := int(asFloat(average[countKey]))
+	label := "sin ofertas"
+	if count > 0 {
+		label = fmt.Sprintf("%d ofertas", count)
+	} else if liveCount > 0 {
+		label = fmt.Sprintf("%d ofertas", liveCount)
 	}
 	return median, label
 }

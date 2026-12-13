@@ -35,6 +35,30 @@ func TestDashboardPriceAlertsUsesSameSideLiveMedian(t *testing.T) {
 	}
 }
 
+func TestDashboardPriceAlertsPrefiereMedianasOficialesCompletas(t *testing.T) {
+	markets := []runtimeconfig.Market{{
+		Code: "CLASICA", Label: "Clásica", Currency: "USD", Active: true,
+		BuyMaxRate: 1.06, SellMinRate: 0.95,
+	}}
+	market := map[string]any{"CLASICA": map[string]any{"offers": []any{
+		map[string]any{"type": "buy", "rate": 1.00, "status": "open"},
+		map[string]any{"type": "sell", "rate": 1.10, "status": "open"},
+	}}}
+	averages := map[string]any{"CLASICA": map[string]any{
+		"medianBuy": 1.02, "medianSell": 1.08,
+		"countBuy": 79.0, "countSell": 363.0,
+	}}
+	api := &DashboardAPI{}
+	summary := api.priceAlerts(context.Background(), markets, market, averages)
+	buy, sell := summary.Items[0], summary.Items[1]
+	if buy.Reference != 1.02 || buy.Count != 79 {
+		t.Fatalf("buy = %+v", buy)
+	}
+	if sell.Reference != 1.08 || sell.Count != 363 {
+		t.Fatalf("sell = %+v", sell)
+	}
+}
+
 func TestDashboardPriceAlertsFallsBackToAveragesAndSettings(t *testing.T) {
 	markets := []runtimeconfig.Market{{
 		Code: "CLASICA", Label: "Clásica", Currency: "USD", Active: true,

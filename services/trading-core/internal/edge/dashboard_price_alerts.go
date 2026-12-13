@@ -106,6 +106,17 @@ func priceReference(
 	averages map[string]any,
 	coin, side string,
 ) (float64, int) {
+	average := priceMap(averages[coin])
+	medianKey, averageKey, countKey := "medianBuy", "averageBuy", "countBuy"
+	if side == "sell" {
+		medianKey, averageKey, countKey = "medianSell", "averageSell", "countSell"
+	}
+	// La mediana oficial abarca toda la ventana de QvaPay. La página viva del
+	// panel es una muestra corta y sólo debe usarse si falta la oficial.
+	if reference := priceFloat(average[medianKey]); reference > 0 {
+		return reference, int(priceFloat(average[countKey]))
+	}
+
 	entry := priceMap(market[coin])
 	offers := priceList(entry["offers"])
 	rates := make([]float64, 0, len(offers))
@@ -127,15 +138,7 @@ func priceReference(
 	if len(rates) > 0 {
 		return priceMedian(rates), len(rates)
 	}
-	average := priceMap(averages[coin])
-	medianKey, averageKey, countKey := "medianBuy", "averageBuy", "countBuy"
-	if side == "sell" {
-		medianKey, averageKey, countKey = "medianSell", "averageSell", "countSell"
-	}
-	reference := priceFloat(average[medianKey])
-	if reference <= 0 {
-		reference = priceFloat(average[averageKey])
-	}
+	reference := priceFloat(average[averageKey])
 	return reference, int(priceFloat(average[countKey]))
 }
 

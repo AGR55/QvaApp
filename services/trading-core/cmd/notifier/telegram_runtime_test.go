@@ -44,8 +44,21 @@ func TestOfferSideStatsUsaConteoPorLadoCuandoNoHayOfertas(t *testing.T) {
 	average := map[string]any{"countBuy": 79.0, "countSell": 363.0, "medianBuy": 1.06, "medianSell": 1.07}
 	buyMedian, buyLabel := offerSideStats(average, "buy", 0, 0)
 	sellMedian, sellLabel := offerSideStats(average, "sell", 0, 0)
-	if buyMedian != 1.06 || buyLabel != "79 ops" || sellMedian != 1.07 || sellLabel != "363 ops" {
+	if buyMedian != 1.06 || buyLabel != "79 ofertas" || sellMedian != 1.07 || sellLabel != "363 ofertas" {
 		t.Fatalf("buy=%v/%s sell=%v/%s", buyMedian, buyLabel, sellMedian, sellLabel)
+	}
+}
+
+func TestOfferSideStatsPrefiereLaMedianaOficialCompleta(t *testing.T) {
+	average := map[string]any{"countSell": 413.0, "medianSell": 1140.0, "averageSell": 1138.0}
+	median, label := offerSideStats(average, "sell", 9, 1180)
+	if median != 1140 || label != "413 ofertas" {
+		t.Fatalf("median=%v label=%s, quiero 1140/413 ofertas", median, label)
+	}
+
+	liveMedian, liveLabel := offerSideStats(map[string]any{}, "sell", 9, 1180)
+	if liveMedian != 1180 || liveLabel != "9 ofertas" {
+		t.Fatalf("fallback live = %v/%s", liveMedian, liveLabel)
 	}
 }
 
