@@ -53,6 +53,7 @@ type config struct {
 	LiveDashboard     bool
 	ChatWatchEnabled  bool
 	ChatAutoCancel    bool
+	AutoCancelEnabled bool
 	ChatWatchMS       int
 	ChatCancelGraceMS int
 	QvaToken          string
@@ -263,7 +264,11 @@ func run(logger *slog.Logger) error {
 								configs := &runtimeconfig.Repository{Pool: writePool}
 								localOps := postgres.NewLocalOperationRepository(writePool)
 								go runOfferRefresh(ctx, logger, readClient, client, configs)
-								go runAutoCancel(ctx, logger, readClient, client, configs, localOps, exclusions)
+								if cfg.AutoCancelEnabled {
+									go runAutoCancel(ctx, logger, readClient, client, configs, localOps, exclusions)
+								} else {
+									logger.Info("autocancelación por tiempo desactivada; solo se cancela manualmente")
+								}
 								fiatSync := &edge.FiatSyncer{
 									Reader: readClient, Recorder: configs, Logger: logger,
 									StartedAt: fiatLedgerStartedAt(writePool),
@@ -658,6 +663,7 @@ func loadConfig() (config, error) {
 
 		ChatWatchEnabled:  true,
 		ChatAutoCancel:    false,
+		AutoCancelEnabled: false,
 		ChatWatchMS:       15_000,
 		ChatCancelGraceMS: 900_000,
 	}
@@ -671,6 +677,7 @@ func loadConfig() (config, error) {
 		"EDGE_LIVE_DASHBOARD":           &cfg.LiveDashboard,
 		"EDGE_CHAT_WATCH_ENABLED":       &cfg.ChatWatchEnabled,
 		"EDGE_CHAT_AUTO_CANCEL_ENABLED": &cfg.ChatAutoCancel,
+		"EDGE_AUTO_CANCEL_ENABLED":      &cfg.AutoCancelEnabled,
 		"EDGE_QVAPAY_WEBHOOK_ENABLED":   &cfg.WebhookEnabled,
 		"SYNC_ENABLED":                  &cfg.SyncEnabled,
 	} {
