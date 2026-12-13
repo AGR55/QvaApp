@@ -45,11 +45,15 @@ func (repository *LocalOperationRepository) Upsert(ctx context.Context, operatio
 	if operation.UUID == "" {
 		return errors.New("local operations: uuid vacío")
 	}
+	createdAt := operation.CreatedAt
+	if createdAt <= 0 {
+		createdAt = operation.UpdatedAt
+	}
 	_, err := repository.pool.Exec(ctx, `
 		INSERT INTO shadow.local_operations
 			(uuid, offer_type, coin, amount, receive, rate, state, auto_applied,
 			 order_uuid, counterparty_id, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (uuid) DO UPDATE SET
 			offer_type = EXCLUDED.offer_type,
 			coin = EXCLUDED.coin,
@@ -60,10 +64,12 @@ func (repository *LocalOperationRepository) Upsert(ctx context.Context, operatio
 			auto_applied = EXCLUDED.auto_applied,
 			order_uuid = CASE WHEN EXCLUDED.order_uuid = '' THEN shadow.local_operations.order_uuid ELSE EXCLUDED.order_uuid END,
 			counterparty_id = COALESCE(NULLIF(EXCLUDED.counterparty_id, ''), shadow.local_operations.counterparty_id),
+			created_at = CASE WHEN EXCLUDED.created_at > shadow.local_operations.created_at
+			                  THEN EXCLUDED.created_at ELSE shadow.local_operations.created_at END,
 			updated_at = EXCLUDED.updated_at`,
 		operation.UUID, operation.OfferType, operation.Coin, operation.Amount,
 		operation.Receive, operation.Rate, operation.State, operation.AutoApplied,
-		operation.OrderUUID, operation.CounterpartyID, operation.UpdatedAt,
+		operation.OrderUUID, operation.CounterpartyID, createdAt, operation.UpdatedAt,
 	)
 	if err != nil {
 		return fmt.Errorf("local operations: no se pudo guardar %q: %w", operation.UUID, err)
