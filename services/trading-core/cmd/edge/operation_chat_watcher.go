@@ -36,7 +36,7 @@ const (
 )
 
 const (
-	chatStartBuyNotice    = "Operación iniciada. Si deseas cancelar, escribe «cancelar» en este chat. Realizaré el pago y lo marcaré en QvaPay. Al finalizar, recuerda valorar."
+	chatStartBuyNotice    = "Operación iniciada. Si deseas cancelar, escribe «cancelar» en este chat; la cancelación requiere confirmación. Realizaré el pago y lo marcaré en QvaPay. Al finalizar, recuerda valorar."
 	chatStartSellNotice   = "Operación iniciada. Cuando realices el pago, márcalo en QvaPay. Al finalizar, recuerda valorar."
 	chatPaymentSellerText = "Confirmación recibida. El pago será revisado y, tras verificarlo, se liberará el saldo."
 	chatPaymentBuyerText  = "Pago marcado. Revisa la recepción y, tras confirmarla, libera el saldo."

@@ -251,7 +251,7 @@ func appendApplyInstructions(message, offerType string) string {
 	if strings.EqualFold(strings.TrimSpace(offerType), "sell") {
 		// Mi compra: la contraparte vende QUSD. Sólo esta operación permite
 		// cancelación automática por petición en el chat.
-		suffix = "Si deseas cancelar, escribe «cancelar» en este chat. Realizaré el pago y lo marcaré en QvaPay. Al finalizar, recuerda valorar."
+		suffix = "Si deseas cancelar, escribe «cancelar» en este chat; la cancelación requiere confirmación. Realizaré el pago y lo marcaré en QvaPay. Al finalizar, recuerda valorar."
 	}
 	lower := strings.ToLower(message)
 	if strings.Contains(lower, strings.ToLower(suffix)) {
