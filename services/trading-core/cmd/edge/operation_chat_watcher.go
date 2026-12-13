@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -28,7 +31,7 @@ const (
 	operationChatPaymentWindow   = 2 * time.Hour
 	operationChatMessageMaxAge   = 24 * time.Hour
 	operationChatRequestTimeout  = 20 * time.Second
-	operationChatCancelCooldown  = time.Minute
+	operationChatCancelGrace     = 15 * time.Minute
 	operationChatLogInterval     = 5 * time.Minute
 )
 
@@ -41,6 +44,8 @@ const (
 	chatCancelConfirmed   = "Entendido. La operación fue cancelada."
 	chatRemoteCancelled   = "La operación ya no está activa; quedó cancelada. Gracias por avisar."
 	chatCancelRefused     = "No puedo cancelar automáticamente esta operación porque el pago ya fue marcado o el estado no lo permite. Revisa la operación en QvaPay."
+	chatCancelCleared     = "Pago marcado. La solicitud de cancelación queda sin efecto; la operación continúa."
+	chatCancelRequested   = "Solicitud de cancelación recibida. La cancelación no es automática: requiere confirmación. Si ya pagaste, marca el pago en QvaPay. El operador fue avisado."
 )
 
 type chatWatchOfferReader interface {
@@ -73,6 +78,56 @@ type chatWatchMessageStore interface {
 	SaveMessage(ctx context.Context, message edge.ChatMessage) error
 }
 
+type chatWatchNotifier interface {
+	Send(ctx context.Context, text, key string) error
+}
+
+type chatNotifierClient struct {
+	url   string
+	token string
+	http  *http.Client
+}
+
+func newChatNotifierClient() chatWatchNotifier {
+	url := strings.TrimSpace(os.Getenv("NOTIFIER_URL"))
+	if url == "" {
+		return nil
+	}
+	return &chatNotifierClient{
+		url: strings.TrimRight(url, "/"), token: strings.TrimSpace(os.Getenv("NOTIFIER_INTERNAL_TOKEN")),
+		http: &http.Client{Timeout: 5 * time.Second},
+	}
+}
+
+func (client *chatNotifierClient) Send(ctx context.Context, text, key string) error {
+	if client == nil || strings.TrimSpace(text) == "" {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]string{"text": text, "dedupeKey": key})
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		client.url+"/notify", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	if client.token != "" {
+		request.Header.Set("X-Notifier-Token", client.token)
+	}
+	response, err := client.http.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(response.Body, 512))
+		return fmt.Errorf("notifier respondió %d: %s", response.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
 type chatWatchStateStore interface {
 	ListWatchOperations(ctx context.Context, completedSinceMS int64, limit int) ([]postgres.ChatWatchOperation, error)
 	EnsureChatState(ctx context.Context, operationUUID string, baselineMS, nowMS int64) error
@@ -84,6 +139,7 @@ type chatWatchStateStore interface {
 	AdvanceChatMessages(ctx context.Context, operationUUID string, atMS int64, messageID string, nowMS int64) error
 	ClaimChatCancel(ctx context.Context, operationUUID string, nowMS int64, cooldown time.Duration) (bool, error)
 	ConfirmChatCancel(ctx context.Context, operationUUID string, nowMS int64) error
+	ClearChatCancel(ctx context.Context, operationUUID string, nowMS int64) error
 }
 
 // operationChatWatcher vigila los chats de operaciones activas. Corre en el
@@ -98,9 +154,11 @@ type operationChatWatcher struct {
 	exclusions chatWatchExclusions
 	recorder   chatWatchRecorder
 	messages   chatWatchMessageStore
+	notifier   chatWatchNotifier
 	logger     *slog.Logger
 	now        func() time.Time
 	interval   time.Duration
+	grace      time.Duration
 	autoCancel bool
 
 	ownMu   sync.Mutex
@@ -128,8 +186,8 @@ func newOperationChatWatcher(
 		reader: reader, chat: chat, mutations: mutations, states: states,
 		localOps: localOps, exclusions: exclusions, recorder: recorder,
 		messages: messages, logger: logger, now: time.Now,
-		interval: defaultOperationChatInterval, autoCancel: true,
-		lastLog: make(map[string]time.Time),
+		interval: defaultOperationChatInterval, grace: operationChatCancelGrace,
+		autoCancel: true, lastLog: make(map[string]time.Time),
 	}
 }
 
@@ -315,15 +373,86 @@ func (watcher *operationChatWatcher) watchOperation(
 		}
 	}
 
+	skipCancelScan := false
 	if watcher.autoCancel && operation.OfferType == "sell" && offerErr == nil {
-		pending := newChatMessages(messages, state.LastMessageAt)
-		if state.CancelReplyAt != 0 && state.CancelConfirmedAt == 0 {
-			// Un rechazo anterior no debe ocultar la solicitud para siempre:
-			// si QvaPay pasa a processing, se reintenta aunque el cursor ya
-			// hubiera avanzado en un despliegue previo.
-			pending = messages
+		if state.CancelRequestedAt != 0 && state.CancelConfirmedAt == 0 {
+			if paid {
+				if err := watcher.clearPendingCancel(ctx, operation, order, &state, nowMS); err != nil {
+					return nil
+				}
+				skipCancelScan = true
+			} else if nowMS-state.CancelRequestedAt >= watcher.grace.Milliseconds() {
+				if err := watcher.cancelAfterGrace(ctx, operation, order, &state, messages, status, nowMS); err != nil {
+					return nil
+				}
+				return nil
+			} else {
+				if state.CancelReplyAt == 0 {
+					if err := watcher.sendCancelPending(ctx, operation, order, &state, nowMS); err != nil {
+						return nil
+					}
+				}
+				return nil
+			}
 		}
-		for _, message := range pending {
+		if !skipCancelScan {
+			pending := newChatMessages(messages, state.LastMessageAt)
+			if state.CancelReplyAt != 0 && state.CancelConfirmedAt == 0 && state.CancelRequestedAt == 0 {
+				// Un rechazo anterior no debe ocultar la solicitud para siempre:
+				// si QvaPay pasa a processing, se reintenta aunque el cursor ya
+				// hubiera avanzado en un despliegue previo.
+				pending = messages
+			}
+			for _, message := range pending {
+				if message.IsModerator || counterparty == "" || message.PeerID != counterparty {
+					continue
+				}
+				if message.CreatedAt < operation.CreatedAt ||
+					message.CreatedAt < now.Add(-operationChatMessageMaxAge).UnixMilli() {
+					continue
+				}
+				if !cancelIntent(message.Message) {
+					continue
+				}
+				if paid || status != "processing" {
+					if state.CancelReplyAt == 0 {
+						if err := watcher.send(ctx, operation, order, chatCancelRefused); err != nil {
+							return nil
+						}
+						_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
+						watcher.record(ctx, "chat_cancel_refused", operation.UUID, message.Message, "paid_or_not_processing")
+						watcher.notify(ctx, fmt.Sprintf(
+							"⚠️ La contraparte de %s pidió cancelar, pero el pago ya está marcado o QvaPay no está en processing. No se canceló.",
+							operation.UUID), "chat-cancel-refused:"+operation.UUID)
+					}
+					// No se avanza el cursor: si QvaPay pasa a processing, se
+					// reintenta la cancelación sin volver a avisar.
+					return nil
+				}
+				if operation.State != "applied" && operation.State != "acknowledged" {
+					return nil
+				}
+				if state.CancelRequestedAt != 0 {
+					return nil
+				}
+				claimed, claimErr := watcher.states.ClaimChatCancel(ctx, operation.UUID, nowMS, 0)
+				if claimErr != nil {
+					return claimErr
+				}
+				if !claimed {
+					return nil
+				}
+				state.CancelRequestedAt = nowMS
+				if err := watcher.sendCancelPending(ctx, operation, order, &state, nowMS); err != nil {
+					return nil
+				}
+				return nil
+			}
+		}
+	}
+
+	if !watcher.autoCancel && operation.OfferType == "sell" && offerErr == nil {
+		for _, message := range newChatMessages(messages, state.LastMessageAt) {
 			if message.IsModerator || counterparty == "" || message.PeerID != counterparty {
 				continue
 			}
@@ -331,56 +460,123 @@ func (watcher *operationChatWatcher) watchOperation(
 				message.CreatedAt < now.Add(-operationChatMessageMaxAge).UnixMilli() {
 				continue
 			}
-			if !cancelIntent(message.Message) {
+			if !cancelIntent(message.Message) || state.CancelReplyAt != 0 {
 				continue
 			}
-			if paid || status != "processing" {
-				if state.CancelReplyAt == 0 {
-					if err := watcher.send(ctx, operation, order, chatCancelRefused); err != nil {
-						return nil
-					}
-					_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
-					watcher.record(ctx, "chat_cancel_refused", operation.UUID, message.Message, "paid_or_not_processing")
-				}
-				// No se avanza el cursor: si QvaPay pasa a processing, se
-				// reintenta la cancelación sin volver a avisar.
+			text := chatCancelRequested
+			reason := "solicitud registrada; sin autocancelación"
+			if paid {
+				text = chatCancelRefused
+				reason = "pago ya marcado"
+			}
+			if err := watcher.send(ctx, operation, order, text); err != nil {
 				return nil
 			}
-			if operation.State != "applied" && operation.State != "acknowledged" {
-				break
-			}
-			claimed, claimErr := watcher.states.ClaimChatCancel(ctx, operation.UUID, nowMS, operationChatCancelCooldown)
-			if claimErr != nil {
-				return claimErr
-			}
-			if !claimed {
-				// Otro tick ya reservó el intento o el cooldown sigue activo.
-				// Si la cancelación ya se confirmó, el mensaje está resuelto.
-				if state.CancelConfirmedAt != 0 {
-					watcher.advance(ctx, operation.UUID, messages, nowMS)
-				}
-				return nil
-			}
-			if _, cancelErr := watcher.mutations.Cancel(ctx, operation.UUID, order); cancelErr != nil {
-				watcher.record(ctx, "chat_cancel_failed", operation.UUID, message.Message, "QvaPay rechazó la cancelación")
-				return nil
-			}
-			if watcher.exclusions != nil {
-				_ = watcher.exclusions.ExcludeOffer(ctx, operation.UUID, "chat_cancel", nowMS)
-			}
-			if watcher.localOps != nil {
-				_ = watcher.localOps.SetState(ctx, operation.UUID, "cancelled", nowMS)
-			}
-			_ = watcher.states.ConfirmChatCancel(ctx, operation.UUID, nowMS)
-			_ = watcher.send(ctx, operation, order, chatCancelConfirmed)
-			watcher.record(ctx, "chat_cancel_confirmed", operation.UUID, message.Message, "solicitud de la contraparte")
-			watcher.advance(ctx, operation.UUID, messages, nowMS)
-			return nil
+			_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
+			state.CancelReplyAt = nowMS
+			watcher.record(ctx, "chat_cancel_requested", operation.UUID, message.Message, reason)
+			watcher.notify(ctx, fmt.Sprintf(
+				"⚠️ La contraparte de %s pidió cancelar. No se canceló automáticamente; revisa la operación y confirma si procede.",
+				operation.UUID), "chat-cancel-requested:"+operation.UUID+":"+message.ID)
+			break
 		}
 	}
 
 	watcher.advance(ctx, operation.UUID, messages, nowMS)
 	return nil
+}
+
+func (watcher *operationChatWatcher) sendCancelPending(
+	ctx context.Context,
+	operation postgres.ChatWatchOperation,
+	order string,
+	state *postgres.OperationChatState,
+	nowMS int64,
+) error {
+	minutes := int(watcher.grace.Minutes())
+	if minutes < 1 {
+		minutes = 1
+	}
+	text := fmt.Sprintf(
+		"Solicitud de cancelación recibida. Si no se marca el pago en %d minutos, la operación se cancelará. Si ya pagaste, marca el pago en QvaPay.",
+		minutes)
+	if err := watcher.send(ctx, operation, order, text); err != nil {
+		return err
+	}
+	_ = watcher.states.MarkCancelReply(ctx, operation.UUID, nowMS)
+	state.CancelReplyAt = nowMS
+	watcher.record(ctx, "chat_cancel_pending", operation.UUID, text, "")
+	watcher.notify(ctx, fmt.Sprintf(
+		"⚠️ La contraparte de %s pidió cancelar. Si ya pagaste, marca el pago antes de %d minutos; si no, la operación se cancelará.",
+		operation.UUID, minutes), fmt.Sprintf("chat-cancel-pending:%s:%d", operation.UUID, state.CancelRequestedAt))
+	return nil
+}
+
+func (watcher *operationChatWatcher) clearPendingCancel(
+	ctx context.Context,
+	operation postgres.ChatWatchOperation,
+	order string,
+	state *postgres.OperationChatState,
+	nowMS int64,
+) error {
+	if err := watcher.send(ctx, operation, order, chatCancelCleared); err != nil {
+		return err
+	}
+	_ = watcher.states.ClearChatCancel(ctx, operation.UUID, nowMS)
+	state.CancelRequestedAt = 0
+	state.CancelReplyAt = 0
+	watcher.record(ctx, "chat_cancel_cleared", operation.UUID, chatCancelCleared, "pago marcado")
+	watcher.notify(ctx, fmt.Sprintf(
+		"✅ Pago marcado en %s; la solicitud de cancelación quedó sin efecto.", operation.UUID),
+		fmt.Sprintf("chat-cancel-cleared:%s:%d", operation.UUID, nowMS))
+	return nil
+}
+
+func (watcher *operationChatWatcher) cancelAfterGrace(
+	ctx context.Context,
+	operation postgres.ChatWatchOperation,
+	order string,
+	state *postgres.OperationChatState,
+	messages []qvapay.ChatMessage,
+	status string,
+	nowMS int64,
+) error {
+	if status != "processing" {
+		watcher.record(ctx, "chat_cancel_wait_status", operation.UUID, status, "QvaPay no está en processing")
+		return nil
+	}
+	if _, err := watcher.mutations.Cancel(ctx, operation.UUID, order); err != nil {
+		watcher.record(ctx, "chat_cancel_failed", operation.UUID, status, "QvaPay rechazó la cancelación")
+		watcher.notify(ctx, fmt.Sprintf(
+			"⚠️ No se pudo cancelar %s tras la solicitud de la contraparte; QvaPay rechazó la cancelación.",
+			operation.UUID), fmt.Sprintf("chat-cancel-failed:%s:%d", operation.UUID, nowMS/60000))
+		return nil
+	}
+	if watcher.exclusions != nil {
+		_ = watcher.exclusions.ExcludeOffer(ctx, operation.UUID, "chat_cancel", nowMS)
+	}
+	if watcher.localOps != nil {
+		_ = watcher.localOps.SetState(ctx, operation.UUID, "cancelled", nowMS)
+	}
+	_ = watcher.states.ConfirmChatCancel(ctx, operation.UUID, nowMS)
+	_ = watcher.send(ctx, operation, order, chatCancelConfirmed)
+	watcher.record(ctx, "chat_cancel_confirmed", operation.UUID, status, "solicitud de la contraparte")
+	watcher.notify(ctx, fmt.Sprintf(
+		"❌ Operación %s cancelada tras la solicitud de la contraparte y %d minutos sin pago.",
+		operation.UUID, int(watcher.grace.Minutes())), fmt.Sprintf("chat-cancel-confirmed:%s", operation.UUID))
+	watcher.advance(ctx, operation.UUID, messages, nowMS)
+	return nil
+}
+
+func (watcher *operationChatWatcher) notify(ctx context.Context, text, key string) {
+	if watcher.notifier == nil {
+		return
+	}
+	notifyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if err := watcher.notifier.Send(notifyCtx, text, key); err != nil {
+		watcher.warn("chat_notify", "no se pudo avisar al operador por Telegram", "error", err)
+	}
 }
 
 func (watcher *operationChatWatcher) advance(

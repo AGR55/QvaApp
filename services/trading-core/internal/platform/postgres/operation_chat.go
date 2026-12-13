@@ -235,6 +235,23 @@ func (repository *OperationChatRepository) ClaimChatCancel(
 	return tag.RowsAffected() == 1, nil
 }
 
+// ClearChatCancel anula una solicitud pendiente cuando el pago ya se marcó.
+func (repository *OperationChatRepository) ClearChatCancel(
+	ctx context.Context,
+	operationUUID string,
+	nowMS int64,
+) error {
+	if repository == nil || repository.pool == nil {
+		return errors.New("operation chat: repositorio sin pool")
+	}
+	_, err := repository.pool.Exec(ctx, `
+		UPDATE shadow.operation_chat_state
+		SET cancel_requested_at = NULL, cancel_reply_at = NULL, updated_at = $2
+		WHERE operation_uuid = $1 AND cancel_confirmed_at IS NULL`,
+		operationUUID, nowMS)
+	return err
+}
+
 // ConfirmChatCancel marca la cancelación como aplicada.
 func (repository *OperationChatRepository) ConfirmChatCancel(
 	ctx context.Context,

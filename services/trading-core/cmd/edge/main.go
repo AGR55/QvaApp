@@ -31,40 +31,41 @@ const (
 )
 
 type config struct {
-	Port             string
-	StaticDir        string
-	DatabaseURL      string
-	AdminPassword    string
-	SessionSecret    string
-	SecureCookies    bool
-	OperatorsFile    string
-	PublicPushKey    string
-	ChatThreadsFile  string
-	MobileAuthFile   string
-	DashboardFile    string
-	HealthFile       string
-	ExtrasFile       string
-	CooperativeFile  string
-	IconsDir         string
-	TrustedOrigin    string
-	EncryptionKey    string
-	MutationsEnabled bool
-	MutationsLive    bool
-	LiveDashboard    bool
-	ChatWatchEnabled bool
-	ChatAutoCancel   bool
-	ChatWatchMS      int
-	QvaToken         string
-	MutationBaseURL  string
-	HunterFeedURL    string
-	HunterFeedToken  string
-	SyncEnabled      bool
-	SyncBaseURL      string
-	SyncNATSUrl      string
-	SyncEmail        string
-	SyncPassword     string
-	WebhookEnabled   bool
-	WebhookSecret    string
+	Port              string
+	StaticDir         string
+	DatabaseURL       string
+	AdminPassword     string
+	SessionSecret     string
+	SecureCookies     bool
+	OperatorsFile     string
+	PublicPushKey     string
+	ChatThreadsFile   string
+	MobileAuthFile    string
+	DashboardFile     string
+	HealthFile        string
+	ExtrasFile        string
+	CooperativeFile   string
+	IconsDir          string
+	TrustedOrigin     string
+	EncryptionKey     string
+	MutationsEnabled  bool
+	MutationsLive     bool
+	LiveDashboard     bool
+	ChatWatchEnabled  bool
+	ChatAutoCancel    bool
+	ChatWatchMS       int
+	ChatCancelGraceMS int
+	QvaToken          string
+	MutationBaseURL   string
+	HunterFeedURL     string
+	HunterFeedToken   string
+	SyncEnabled       bool
+	SyncBaseURL       string
+	SyncNATSUrl       string
+	SyncEmail         string
+	SyncPassword      string
+	WebhookEnabled    bool
+	WebhookSecret     string
 }
 
 func main() {
@@ -276,11 +277,14 @@ func run(logger *slog.Logger) error {
 										localOps, exclusions, store, store, logger,
 									)
 									watcher.interval = time.Duration(cfg.ChatWatchMS) * time.Millisecond
+									watcher.grace = time.Duration(cfg.ChatCancelGraceMS) * time.Millisecond
 									watcher.autoCancel = cfg.ChatAutoCancel
+									watcher.notifier = newChatNotifierClient()
 									go watcher.Run(ctx)
 									logger.Info("vigilancia del chat de operaciones habilitada",
 										"interval_ms", cfg.ChatWatchMS,
-										"auto_cancel", cfg.ChatAutoCancel)
+										"auto_cancel", cfg.ChatAutoCancel,
+										"cancel_grace_ms", cfg.ChatCancelGraceMS)
 								}
 								logger.Info("bucles de refresco, autocancelación y conciliación fiat habilitados")
 							} else {
@@ -652,9 +656,10 @@ func loadConfig() (config, error) {
 		CooperativeFile: strings.TrimSpace(os.Getenv("EDGE_COOPERATIVE_FILE")),
 		IconsDir:        strings.TrimSpace(os.Getenv("EDGE_MARKET_ICONS_DIR")),
 
-		ChatWatchEnabled: true,
-		ChatAutoCancel:   true,
-		ChatWatchMS:      15_000,
+		ChatWatchEnabled:  true,
+		ChatAutoCancel:    false,
+		ChatWatchMS:       15_000,
+		ChatCancelGraceMS: 900_000,
 	}
 	port, err := strconv.Atoi(cfg.Port)
 	if err != nil || port < 1 || port > 65535 {
@@ -683,6 +688,13 @@ func loadConfig() (config, error) {
 			return config{}, errors.New("EDGE_CHAT_WATCH_INTERVAL_MS inválido")
 		}
 		cfg.ChatWatchMS = value
+	}
+	if raw := strings.TrimSpace(os.Getenv("EDGE_CHAT_CANCEL_GRACE_SECONDS")); raw != "" {
+		value, err := strconv.Atoi(raw)
+		if err != nil || value < 60 || value > 3_600 {
+			return config{}, errors.New("EDGE_CHAT_CANCEL_GRACE_SECONDS inválido")
+		}
+		cfg.ChatCancelGraceMS = value * 1_000
 	}
 	if raw := strings.TrimSpace(os.Getenv("EDGE_SECURE_COOKIES")); raw != "" {
 		value, err := strconv.ParseBool(raw)

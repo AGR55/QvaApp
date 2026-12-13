@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,6 +91,13 @@ func (fake *fakeChatStates) ConfirmChatCancel(_ context.Context, uuid string, no
 	return nil
 }
 
+func (fake *fakeChatStates) ClearChatCancel(_ context.Context, uuid string, _ int64) error {
+	state := fake.state(uuid)
+	state.CancelRequestedAt = 0
+	state.CancelReplyAt = 0
+	return nil
+}
+
 func (fake *fakeChatStates) state(uuid string) *postgres.OperationChatState {
 	if fake.states[uuid] == nil {
 		fake.states[uuid] = &postgres.OperationChatState{OperationUUID: uuid}
@@ -140,6 +148,15 @@ func (fake *fakeLiveChat) count(text string) int {
 	return count
 }
 
+func (fake *fakeLiveChat) has(text string) bool {
+	for _, sent := range fake.sent {
+		if strings.Contains(sent, text) {
+			return true
+		}
+	}
+	return false
+}
+
 type fakeChatMutator struct {
 	calls int
 	err   error
@@ -188,6 +205,22 @@ type fakeChatMessageStore struct{ saved int }
 func (fake *fakeChatMessageStore) SaveMessage(context.Context, edge.ChatMessage) error {
 	fake.saved++
 	return nil
+}
+
+type fakeChatNotifier struct{ sent []string }
+
+func (fake *fakeChatNotifier) Send(_ context.Context, text, _ string) error {
+	fake.sent = append(fake.sent, text)
+	return nil
+}
+
+func (fake *fakeChatNotifier) has(text string) bool {
+	for _, sent := range fake.sent {
+		if strings.Contains(sent, text) {
+			return true
+		}
+	}
+	return false
 }
 
 type chatWatcherFixture struct {
@@ -351,8 +384,18 @@ func TestWatcherReintentaCancelacionCuandoQvaPayPasaAProcessing(t *testing.T) {
 	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("processing debe abrir la gracia, no cancelar: calls=%d", fixture.mutations.calls)
+	}
+	if !fixture.chat.has("Solicitud de cancelación") {
+		t.Fatal("faltó el aviso de cancelación pendiente")
+	}
+	fixture.now = fixture.now.Add(fixture.watcher.grace + time.Second)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
 	if fixture.mutations.calls != 1 {
-		t.Fatalf("debe reintentar al pasar a processing: calls=%d", fixture.mutations.calls)
+		t.Fatalf("debe cancelar al vencer la gracia: calls=%d", fixture.mutations.calls)
 	}
 	if got := fixture.chat.count(chatCancelRefused); got != 1 {
 		t.Fatalf("no debe repetir el rechazo: %d", got)
@@ -408,8 +451,15 @@ func TestWatcherReintentaSolicitudAunqueElCursorHayaAvanzado(t *testing.T) {
 	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("processing debe abrir la gracia: calls=%d", fixture.mutations.calls)
+	}
+	fixture.now = fixture.now.Add(fixture.watcher.grace + time.Second)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
 	if fixture.mutations.calls != 1 {
-		t.Fatalf("debe reintentar con el cursor avanzado: calls=%d", fixture.mutations.calls)
+		t.Fatalf("debe reintentar con el cursor avanzado al vencer la gracia: calls=%d", fixture.mutations.calls)
 	}
 }
 
@@ -504,6 +554,19 @@ func TestWatcherCancelsBuyOperationOnCounterpartyRequest(t *testing.T) {
 	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("la primera petición debe abrir la gracia: calls=%d", fixture.mutations.calls)
+	}
+	if fixture.states.state(operation.UUID).CancelRequestedAt == 0 {
+		t.Fatal("la solicitud debe quedar pendiente")
+	}
+	if !fixture.chat.has("Solicitud de cancelación") {
+		t.Fatal("faltó el aviso de cancelación pendiente")
+	}
+	fixture.now = fixture.now.Add(fixture.watcher.grace + time.Second)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
 	if fixture.mutations.calls != 1 {
 		t.Fatalf("cancelaciones = %d, quiero 1", fixture.mutations.calls)
 	}
@@ -518,6 +581,77 @@ func TestWatcherCancelsBuyOperationOnCounterpartyRequest(t *testing.T) {
 	}
 	if fixture.chat.count(chatCancelConfirmed) != 1 {
 		t.Fatalf("respuesta de cancelación = %d", fixture.chat.count(chatCancelConfirmed))
+	}
+}
+
+func TestWatcherPagoDuranteGraciaAnulaSolicitud(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}
+	operation := fixture.operation("applied")
+	fixture.chat.messages = []qvapay.ChatMessage{{
+		ID: "m-1", PeerID: "peer", CreatedAt: fixture.now.Add(-time.Minute).UnixMilli(),
+		Message: "cancelar",
+	}}
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.states.state(operation.UUID).CancelRequestedAt == 0 {
+		t.Fatal("la solicitud debe quedar pendiente")
+	}
+
+	operation.State = "paid"
+	fixture.reader.offer.Status = "paid"
+	fixture.now = fixture.now.Add(time.Minute)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("el pago debe impedir la cancelación: calls=%d", fixture.mutations.calls)
+	}
+	if got := fixture.chat.count(chatCancelCleared); got != 1 {
+		t.Fatalf("aviso de cancelación anulada = %d, quiero 1", got)
+	}
+	if fixture.states.state(operation.UUID).CancelRequestedAt != 0 {
+		t.Fatal("la solicitud pendiente debe limpiarse")
+	}
+	if !fixture.recorder.has("chat_cancel_cleared") {
+		t.Fatalf("faltó auditoría de anulación: %v", fixture.recorder.actions)
+	}
+}
+
+func TestWatcherModoSeguroAvisaSinCancelar(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.watcher.autoCancel = false
+	notifier := &fakeChatNotifier{}
+	fixture.watcher.notifier = notifier
+	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}
+	operation := fixture.operation("applied")
+	fixture.chat.messages = []qvapay.ChatMessage{{
+		ID: "m-1", PeerID: "peer", CreatedAt: fixture.now.Add(-time.Minute).UnixMilli(),
+		Message: "cancelar",
+	}}
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("el modo seguro no debe cancelar: calls=%d", fixture.mutations.calls)
+	}
+	if got := fixture.chat.count(chatCancelRequested); got != 1 {
+		t.Fatalf("aviso a la contraparte = %d, quiero 1", got)
+	}
+	if !notifier.has("pidió cancelar") {
+		t.Fatalf("faltó el aviso al operador: %v", notifier.sent)
+	}
+	if !fixture.recorder.has("chat_cancel_requested") {
+		t.Fatalf("faltó auditoría: %v", fixture.recorder.actions)
+	}
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixture.chat.count(chatCancelRequested); got != 1 {
+		t.Fatalf("aviso duplicado = %d", got)
 	}
 }
 
@@ -663,6 +797,13 @@ func TestWatcherResuelveContraparteDesdeLaOferta(t *testing.T) {
 		Message: "cancelar",
 	}}
 
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.mutations.calls != 0 {
+		t.Fatalf("la primera petición debe abrir la gracia: calls=%d", fixture.mutations.calls)
+	}
+	fixture.now = fixture.now.Add(fixture.watcher.grace + time.Second)
 	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
 		t.Fatal(err)
 	}

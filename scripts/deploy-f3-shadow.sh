@@ -300,9 +300,11 @@ PY
       existing_chat_watch=$(sed -n 's/^EDGE_CHAT_WATCH_ENABLED=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
       existing_chat_watch=${existing_chat_watch:-true}
       existing_chat_cancel=$(sed -n 's/^EDGE_CHAT_AUTO_CANCEL_ENABLED=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
-      existing_chat_cancel=${existing_chat_cancel:-true}
+      existing_chat_cancel=${existing_chat_cancel:-false}
       existing_chat_interval=$(sed -n 's/^EDGE_CHAT_WATCH_INTERVAL_MS=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
       existing_chat_interval=${existing_chat_interval:-15000}
+      existing_chat_grace=$(sed -n 's/^EDGE_CHAT_CANCEL_GRACE_SECONDS=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
+      existing_chat_grace=${existing_chat_grace:-900}
       temporary_edge_env=$(mktemp "$app_root/edge.env.XXXXXX")
       {
         printf 'EDGE_ADMIN_PASSWORD=%s\n' "$edge_password"
@@ -316,6 +318,9 @@ PY
         printf 'EDGE_CHAT_WATCH_ENABLED=%s\n' "$existing_chat_watch"
         printf 'EDGE_CHAT_AUTO_CANCEL_ENABLED=%s\n' "$existing_chat_cancel"
         printf 'EDGE_CHAT_WATCH_INTERVAL_MS=%s\n' "$existing_chat_interval"
+        printf 'EDGE_CHAT_CANCEL_GRACE_SECONDS=%s\n' "$existing_chat_grace"
+        printf 'NOTIFIER_URL=http://notifier:8092\n'
+        printf 'NOTIFIER_INTERNAL_TOKEN=%s\n' "$notifier_secret"
         if [[ -n ${encrypted_token:-} ]]; then
           printf 'QVA_TOKEN_CIPHERTEXT=%s\n' "$encrypted_token"
         fi

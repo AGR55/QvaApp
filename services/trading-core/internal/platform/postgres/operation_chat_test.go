@@ -113,6 +113,33 @@ func TestOperationChatCancelClaimIsExclusive(t *testing.T) {
 	}
 }
 
+func TestOperationChatClearCancel(t *testing.T) {
+	pool := retentionPool(t)
+	ctx := context.Background()
+	uuid, repository := operationChatFixture(t, pool)
+	now := time.Now().UnixMilli()
+	if err := repository.EnsureChatState(ctx, uuid, now-60_000, now); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := repository.ClaimChatCancel(ctx, uuid, now, time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("claim=%v err=%v", claimed, err)
+	}
+	if err := repository.MarkCancelReply(ctx, uuid, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.ClearChatCancel(ctx, uuid, now+1_000); err != nil {
+		t.Fatal(err)
+	}
+	state, err := repository.ChatState(ctx, uuid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.CancelRequestedAt != 0 || state.CancelReplyAt != 0 {
+		t.Fatalf("el estado pendiente no se limpió: %+v", state)
+	}
+}
+
 func TestOperationChatListIncludesActiveAndRecentCompleted(t *testing.T) {
 	pool := retentionPool(t)
 	ctx := context.Background()
