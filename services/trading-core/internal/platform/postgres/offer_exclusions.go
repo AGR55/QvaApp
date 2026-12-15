@@ -17,6 +17,11 @@ const offerExclusionPrefix = "excluded_offer:"
 // y las del propio bot se conservan sin caducidad.
 const remoteCancelExclusionTTL = 6 * time.Hour
 
+// backfillCancelExclusionTTL evita que una exclusión histórica creada al
+// migrar la lista oculte para siempre una oferta fija que volvió a abrirse.
+// Las cancelaciones manuales nuevas siguen siendo permanentes.
+const backfillCancelExclusionTTL = 14 * 24 * time.Hour
+
 // OfferExclusionRepository conserva las ofertas que el propietario canceló
 // manualmente. Se guardan en runtime_settings para que hunter, core y edge
 // compartan la misma decisión sin una migración adicional.
@@ -100,17 +105,23 @@ func (repository *OfferExclusionRepository) ExcludedOffers(
 	if repository == nil || repository.pool == nil {
 		return nil, errors.New("offer exclusions: repositorio sin pool")
 	}
-	// Una oferta fija puede reabrir tras una cancelación remota. Pasado el TTL
-	// se ignora la exclusión, pero la fila se conserva para que el backfill no
-	// la vuelva a convertir en permanente. Una nueva cancelación la refresca.
+	// Una oferta fija puede reabrir tras una cancelación remota o tras una
+	// exclusión histórica del backfill. Pasado el TTL se ignora la exclusión,
+	// pero la fila se conserva para que el backfill no la vuelva a convertir en
+	// permanente. Una nueva cancelación la refresca.
 	rows, err := repository.pool.Query(ctx, `
 		SELECT key FROM shadow.runtime_settings
 		WHERE key LIKE $1
 		  AND NOT (
-		    value->>'source' = 'remote_cancel'
-		    AND COALESCE((value->>'created_at')::bigint, 0) < $2
+		    (value->>'source' = 'remote_cancel'
+		     AND COALESCE((value->>'created_at')::bigint, 0) < $2)
+		    OR
+		    (value->>'source' = 'backfill_cancel'
+		     AND COALESCE((value->>'created_at')::bigint, 0) < $3)
 		  )`,
-		offerExclusionPrefix+"%", nowMS-remoteCancelExclusionTTL.Milliseconds())
+		offerExclusionPrefix+"%",
+		nowMS-remoteCancelExclusionTTL.Milliseconds(),
+		nowMS-backfillCancelExclusionTTL.Milliseconds())
 	if err != nil {
 		return nil, err
 	}

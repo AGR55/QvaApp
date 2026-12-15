@@ -36,9 +36,13 @@ func TestExcludedOffersExpiraSoloRemoteCancel(t *testing.T) {
 	fresh := fmt.Sprintf("remote-fresh-%d", now)
 	stale := fmt.Sprintf("remote-stale-%d", now)
 	manual := fmt.Sprintf("manual-stale-%d", now)
+	backfillFresh := fmt.Sprintf("backfill-fresh-%d", now)
+	backfillStale := fmt.Sprintf("backfill-stale-%d", now)
 	t.Cleanup(func() {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM shadow.runtime_settings WHERE key LIKE 'excluded_offer:%' AND key = ANY($1)`,
-			[]string{"excluded_offer:" + fresh, "excluded_offer:" + stale, "excluded_offer:" + manual})
+			[]string{"excluded_offer:" + fresh, "excluded_offer:" + stale,
+				"excluded_offer:" + manual, "excluded_offer:" + backfillFresh,
+				"excluded_offer:" + backfillStale})
 	})
 	insert := func(uuid, source string, createdAt int64) {
 		if _, err := pool.Exec(ctx, `
@@ -52,6 +56,8 @@ func TestExcludedOffersExpiraSoloRemoteCancel(t *testing.T) {
 	insert(fresh, "remote_cancel", now)
 	insert(stale, "remote_cancel", now-(7*time.Hour).Milliseconds())
 	insert(manual, "manual_cancel", now-(7*time.Hour).Milliseconds())
+	insert(backfillFresh, "backfill_cancel", now-(13*24*time.Hour).Milliseconds())
+	insert(backfillStale, "backfill_cancel", now-(15*24*time.Hour).Milliseconds())
 
 	excluded, err := repository.ExcludedOffers(ctx, now)
 	if err != nil {
@@ -69,6 +75,12 @@ func TestExcludedOffersExpiraSoloRemoteCancel(t *testing.T) {
 	}
 	if !present[manual] {
 		t.Fatal("una cancelación manual no debe caducar")
+	}
+	if !present[backfillFresh] {
+		t.Fatal("un backfill reciente debe seguir excluido")
+	}
+	if present[backfillStale] {
+		t.Fatal("un backfill histórico no debe bloquear la oferta para siempre")
 	}
 	var staleExists bool
 	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM shadow.runtime_settings WHERE key = $1)`,
