@@ -74,7 +74,7 @@ func (client *Client) SendMenu(ctx context.Context, chatID, text string, keyboar
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		client.BaseURL+"/bot"+client.Token+"/sendMessage", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 
@@ -84,7 +84,7 @@ func (client *Client) SendMenu(ctx context.Context, chatID, text string, keyboar
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("conectar Telegram: %w", err)
+		return fmt.Errorf("conectar Telegram: %w", redactTelegramError(err))
 	}
 	defer response.Body.Close()
 

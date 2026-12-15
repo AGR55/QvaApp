@@ -121,12 +121,18 @@ func (fake *fakeChatReader) User(context.Context) (qvapay.User, error) {
 }
 
 type fakeLiveChat struct {
-	messages []qvapay.ChatMessage
-	sent     []string
-	sendErr  error
+	messages  []qvapay.ChatMessage
+	sent      []string
+	sendErr   error
+	chatErr   error
+	chatCalls int
 }
 
 func (fake *fakeLiveChat) Chat(context.Context, string, string) ([]qvapay.ChatMessage, error) {
+	fake.chatCalls++
+	if fake.chatErr != nil {
+		return nil, fake.chatErr
+	}
 	return fake.messages, nil
 }
 
@@ -652,6 +658,34 @@ func TestWatcherModoSeguroAvisaSinCancelar(t *testing.T) {
 	}
 	if got := fixture.chat.count(chatCancelRequested); got != 1 {
 		t.Fatalf("aviso duplicado = %d", got)
+	}
+}
+
+func TestWatcherChat403BackoffNoRepiteLectura(t *testing.T) {
+	fixture := newChatWatcherFixture(t)
+	fixture.reader.offer = qvapay.Offer{Status: "processing", User: json.RawMessage(`{"uuid":"peer"}`)}
+	fixture.chat.chatErr = &qvapay.APIError{Status: 403}
+	operation := fixture.operation("applied")
+
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err == nil {
+		t.Fatal("se esperaba el error 403 de chat")
+	}
+	if fixture.chat.chatCalls != 1 {
+		t.Fatalf("llamadas = %d, quiero 1", fixture.chat.chatCalls)
+	}
+	fixture.now = fixture.now.Add(time.Minute)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err != nil {
+		t.Fatalf("durante el backoff no debe fallar: %v", err)
+	}
+	if fixture.chat.chatCalls != 1 {
+		t.Fatalf("durante el backoff volvió a leer: %d", fixture.chat.chatCalls)
+	}
+	fixture.now = fixture.now.Add(11 * time.Minute)
+	if err := fixture.watcher.watchOperation(context.Background(), operation); err == nil {
+		t.Fatal("tras el backoff debe volver a intentar y fallar")
+	}
+	if fixture.chat.chatCalls != 2 {
+		t.Fatalf("tras el backoff llamadas = %d, quiero 2", fixture.chat.chatCalls)
 	}
 }
 

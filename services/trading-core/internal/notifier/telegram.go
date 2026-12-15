@@ -62,7 +62,7 @@ func (client *Client) SendMessage(ctx context.Context, chatID, text string) erro
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		client.BaseURL+"/bot"+client.Token+"/sendMessage", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	httpClient := client.HTTP
@@ -71,7 +71,7 @@ func (client *Client) SendMessage(ctx context.Context, chatID, text string) erro
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("conectar Telegram: %w", err)
+		return fmt.Errorf("conectar Telegram: %w", redactTelegramError(err))
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 2048))
@@ -134,12 +134,12 @@ func (client *Client) GetUpdates(
 	endpoint := client.BaseURL + "/bot" + client.Token + "/getUpdates?" + query.Encode()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, redactTelegramError(err)
 	}
 	httpClient := &http.Client{Timeout: timeout + 10*time.Second}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("conectar Telegram: %w", err)
+		return nil, fmt.Errorf("conectar Telegram: %w", redactTelegramError(err))
 	}
 	defer response.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(response.Body, 4<<20))
@@ -169,7 +169,7 @@ func (client *Client) AnswerCallbackQuery(ctx context.Context, callbackID string
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		client.BaseURL+"/bot"+client.Token+"/answerCallbackQuery", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	httpClient := client.HTTP
@@ -178,7 +178,7 @@ func (client *Client) AnswerCallbackQuery(ctx context.Context, callbackID string
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {

@@ -56,7 +56,7 @@ func (client *Client) EditMenu(
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		client.BaseURL+"/bot"+client.Token+"/editMessageText", bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return redactTelegramError(err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	httpClient := client.HTTP
@@ -65,7 +65,7 @@ func (client *Client) EditMenu(
 	}
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("conectar Telegram: %w", err)
+		return fmt.Errorf("conectar Telegram: %w", redactTelegramError(err))
 	}
 	defer response.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 2048))

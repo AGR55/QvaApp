@@ -37,6 +37,10 @@ func TestDefinitiveApplyRejection(t *testing.T) {
 	if definitiveApplyRejection(nil) {
 		t.Fatal("nil no es un rechazo")
 	}
+	limit := &qvapay.MutationError{Status: 400, Body: `{"error":"No puedes aplicar a más de 10 ofertas P2P","code":"BAD_REQUEST"}`}
+	if definitiveApplyRejection(limit) {
+		t.Fatal("el límite de aplicaciones de la cuenta no es un rechazo de la oferta")
+	}
 }
 
 func TestDefinitiveEligibilityReason(t *testing.T) {

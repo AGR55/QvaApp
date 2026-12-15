@@ -460,12 +460,27 @@ func definitiveApplyRejection(err error) bool {
 	if !errors.As(err, &mutationError) {
 		return false
 	}
+	if isQvaPayApplicationLimit(mutationError) {
+		// Es un límite temporal de la cuenta, no una oferta inválida: no se
+		// debe marcar la oferta como rechazada ni impedir reintentarla.
+		return false
+	}
 	switch mutationError.Status {
 	case 400, 403, 409, 422:
 		return true
 	default:
 		return false
 	}
+}
+
+func isQvaPayApplicationLimit(err *qvapay.MutationError) bool {
+	if err == nil || err.Status != 400 {
+		return false
+	}
+	body := strings.ToLower(err.Body)
+	return strings.Contains(body, "más de 10 ofertas") ||
+		strings.Contains(body, "mas de 10 ofertas") ||
+		strings.Contains(body, "more than 10 offers")
 }
 
 func (consumer *hunterConsumer) markRequirementsBlocked(uuid string) {

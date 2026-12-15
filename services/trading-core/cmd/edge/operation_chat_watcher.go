@@ -23,16 +23,17 @@ import (
 )
 
 const (
-	defaultOperationChatInterval = 15 * time.Second
-	operationChatBatch           = 20
-	operationChatCompletedWindow = 15 * time.Minute
-	operationChatStartGrace      = 30 * time.Second
-	operationChatStartWindow     = time.Hour
-	operationChatPaymentWindow   = 2 * time.Hour
-	operationChatMessageMaxAge   = 24 * time.Hour
-	operationChatRequestTimeout  = 20 * time.Second
-	operationChatCancelGrace     = 15 * time.Minute
-	operationChatLogInterval     = 5 * time.Minute
+	defaultOperationChatInterval  = 15 * time.Second
+	operationChatBatch            = 20
+	operationChatCompletedWindow  = 15 * time.Minute
+	operationChatStartGrace       = 30 * time.Second
+	operationChatStartWindow      = time.Hour
+	operationChatPaymentWindow    = 2 * time.Hour
+	operationChatMessageMaxAge    = 24 * time.Hour
+	operationChatRequestTimeout   = 20 * time.Second
+	operationChatCancelGrace      = 15 * time.Minute
+	operationChatForbiddenBackoff = 10 * time.Minute
+	operationChatLogInterval      = 5 * time.Minute
 )
 
 const (
@@ -166,6 +167,9 @@ type operationChatWatcher struct {
 
 	logMu   sync.Mutex
 	lastLog map[string]time.Time
+
+	backoffMu sync.Mutex
+	backoff   map[string]time.Time
 }
 
 func newOperationChatWatcher(
@@ -188,6 +192,7 @@ func newOperationChatWatcher(
 		messages: messages, logger: logger, now: time.Now,
 		interval: defaultOperationChatInterval, grace: operationChatCancelGrace,
 		autoCancel: true, lastLog: make(map[string]time.Time),
+		backoff: make(map[string]time.Time),
 	}
 }
 
@@ -246,6 +251,9 @@ func (watcher *operationChatWatcher) watchOperation(
 ) error {
 	now := watcher.now()
 	nowMS := now.UnixMilli()
+	if until, ok := watcher.chatBackoffUntil(operation.UUID); ok && now.Before(until) {
+		return nil
+	}
 	if err := watcher.states.EnsureChatState(ctx, operation.UUID, operation.CreatedAt, nowMS); err != nil {
 		return err
 	}
@@ -316,13 +324,13 @@ func (watcher *operationChatWatcher) watchOperation(
 	messages, err := watcher.chat.Chat(ctx, operation.UUID, order)
 	if err != nil {
 		var apiErr *qvapay.APIError
-		if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
-			// La oferta ya no existe: no hay chat que vigilar ni operación
-			// que cancelar. El conciliador cerrará el estado local.
-			return nil
+		if errors.As(err, &apiErr) &&
+			(apiErr.Status == http.StatusForbidden || apiErr.Status == http.StatusNotFound) {
+			watcher.setChatBackoff(operation.UUID, now.Add(operationChatForbiddenBackoff))
 		}
 		return err
 	}
+	watcher.clearChatBackoff(operation.UUID)
 
 	completed := operation.State == "completed" || status == "completed"
 	paid := operation.State == "paid" || status == "paid" || completed
@@ -566,6 +574,25 @@ func (watcher *operationChatWatcher) cancelAfterGrace(
 		operation.UUID, int(watcher.grace.Minutes())), fmt.Sprintf("chat-cancel-confirmed:%s", operation.UUID))
 	watcher.advance(ctx, operation.UUID, messages, nowMS)
 	return nil
+}
+
+func (watcher *operationChatWatcher) chatBackoffUntil(operationUUID string) (time.Time, bool) {
+	watcher.backoffMu.Lock()
+	defer watcher.backoffMu.Unlock()
+	until, ok := watcher.backoff[operationUUID]
+	return until, ok
+}
+
+func (watcher *operationChatWatcher) setChatBackoff(operationUUID string, until time.Time) {
+	watcher.backoffMu.Lock()
+	watcher.backoff[operationUUID] = until
+	watcher.backoffMu.Unlock()
+}
+
+func (watcher *operationChatWatcher) clearChatBackoff(operationUUID string) {
+	watcher.backoffMu.Lock()
+	delete(watcher.backoff, operationUUID)
+	watcher.backoffMu.Unlock()
 }
 
 func (watcher *operationChatWatcher) notify(ctx context.Context, text, key string) {

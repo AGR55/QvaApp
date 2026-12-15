@@ -64,6 +64,7 @@ required_paths=(
   deploy/f3-hunter-alerts.yml
   deploy/compose.f3-shadow.yaml
   scripts/deploy-f3-shadow.sh
+  scripts/backup-f3-shadow-postgres.sh
   scripts/f3-shadow-replay.sh
   scripts/f3-shadow-audit.sh
   scripts/f3-shadow-workflows.sh
@@ -197,6 +198,7 @@ for required_member in \
   services/go.work \
   deploy/compose.f3-shadow.yaml \
   scripts/deploy-f3-shadow.sh \
+  scripts/backup-f3-shadow-postgres.sh \
   scripts/f3-shadow-replay.sh \
   scripts/f3-shadow-audit.sh \
   scripts/f3-shadow-workflows.sh \
