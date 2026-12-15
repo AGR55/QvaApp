@@ -307,6 +307,22 @@ PY
       existing_chat_grace=${existing_chat_grace:-900}
       existing_auto_cancel=$(sed -n 's/^EDGE_AUTO_CANCEL_ENABLED=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
       existing_auto_cancel=${existing_auto_cancel:-false}
+      # Token dedicado de solo lectura para el fiat (Magda). Se conserva entre
+      # despliegues en un archivo 600 y nunca sustituye a la clave del panel.
+      fiat_read_token_file="$app_root/fiat-read.token"
+      if [[ ! -s $fiat_read_token_file ]]; then
+        existing_fiat_read=$(sed -n 's/^EDGE_FIAT_READ_TOKEN=//p' "$app_root/edge.env" 2>/dev/null | tail -1 | tr -d '\r')
+        temporary_fiat_read=$(mktemp "$app_root/fiat-read.token.XXXXXX")
+        if [[ -n $existing_fiat_read ]]; then
+          printf '%s' "$existing_fiat_read" > "$temporary_fiat_read"
+        else
+          openssl rand -hex 32 > "$temporary_fiat_read"
+        fi
+        chmod 600 "$temporary_fiat_read"
+        mv -f "$temporary_fiat_read" "$fiat_read_token_file"
+        unset existing_fiat_read
+      fi
+      chmod 600 "$fiat_read_token_file"
       temporary_edge_env=$(mktemp "$app_root/edge.env.XXXXXX")
       {
         printf 'EDGE_ADMIN_PASSWORD=%s\n' "$edge_password"
@@ -327,6 +343,7 @@ PY
         if [[ -n ${encrypted_token:-} ]]; then
           printf 'QVA_TOKEN_CIPHERTEXT=%s\n' "$encrypted_token"
         fi
+        printf 'EDGE_FIAT_READ_TOKEN=%s\n' "$(tr -d '\r\n' < "$fiat_read_token_file")"
         printf 'QVAPAY_API_BASE_URL=%s\n' "${QVAPAY_API_BASE_URL:-https://api.qvapay.com}"
         webhook_secret_file="$app_root/webhook.secret"
         # QvaPay firma con el secreto que ya tenía TS. Se descifra de la

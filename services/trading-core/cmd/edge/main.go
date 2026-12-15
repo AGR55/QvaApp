@@ -67,6 +67,7 @@ type config struct {
 	SyncPassword      string
 	WebhookEnabled    bool
 	WebhookSecret     string
+	FiatReadToken     string
 }
 
 func main() {
@@ -152,6 +153,13 @@ func run(logger *slog.Logger) error {
 	var pushSubscriptions *edge.PushSubscriptionsAPI
 	var analyticsFees *edge.AnalyticsFeesAPI
 	var mutations *edge.MutationsAPI
+	var fiatReadStore edge.FiatReadStore
+	if writePool != nil {
+		fiatReadStore = &runtimeconfig.Repository{Pool: writePool}
+	} else if pool != nil {
+		fiatReadStore = &runtimeconfig.Repository{Pool: pool}
+	}
+	fiatRead := &edge.FiatReadAPI{Token: cfg.FiatReadToken, Store: fiatReadStore}
 	qvapayWebhook := &edge.QvapayWebhookAPI{
 		Enabled: cfg.WebhookEnabled, Secret: cfg.WebhookSecret,
 		ForwardURL: cfg.HunterFeedURL, ForwardToken: cfg.HunterFeedToken,
@@ -421,6 +429,10 @@ func run(logger *slog.Logger) error {
 		}
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/fiat" {
+			fiatRead.ServeHTTP(w, r)
+			return
+		}
 		if session != nil && r.URL.Path == "/api/session" {
 			session.ServeHTTP(w, r)
 			return
@@ -642,6 +654,7 @@ func loadConfig() (config, error) {
 		SessionSecret:   strings.TrimSpace(os.Getenv("EDGE_SESSION_SECRET")),
 		TrustedOrigin:   strings.TrimSpace(os.Getenv("EDGE_TRUSTED_ORIGIN")),
 		WebhookSecret:   strings.TrimSpace(os.Getenv("EDGE_QVAPAY_WEBHOOK_SECRET")),
+		FiatReadToken:   strings.TrimSpace(os.Getenv("EDGE_FIAT_READ_TOKEN")),
 		QvaToken:        strings.TrimSpace(os.Getenv("QVA_TOKEN_CIPHERTEXT")),
 		MutationBaseURL: envOrDefault("QVAPAY_API_BASE_URL", "https://api.qvapay.com"),
 		HunterFeedURL:   envOrDefault("HUNTER_FEED_URL", "http://hunter:8091/feed"),
@@ -709,6 +722,9 @@ func loadConfig() (config, error) {
 			return config{}, errors.New("EDGE_SECURE_COOKIES inválido")
 		}
 		cfg.SecureCookies = value
+	}
+	if cfg.FiatReadToken != "" && len(cfg.FiatReadToken) < 32 {
+		return config{}, errors.New("EDGE_FIAT_READ_TOKEN debe tener al menos 32 caracteres")
 	}
 	return cfg, nil
 }
