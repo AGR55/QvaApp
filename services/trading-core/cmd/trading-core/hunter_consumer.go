@@ -75,6 +75,9 @@ type hunterConsumer struct {
 	rejected            map[string]time.Time
 	requirementsBlocked map[string]time.Time
 
+	applyCooldownUntil atomic.Int64
+	applyCooldownCount atomic.Uint64
+
 	balanceMu    sync.Mutex
 	balanceValue decimal.Value
 	balanceAt    time.Time
@@ -593,6 +596,9 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 			if consumer.isOfferExcluded(ctx, task.payload.OfferUUID) {
 				reason = "Oferta excluida por cancelación manual"
 			}
+			if reason == "" && consumer.applyCooldownActive(time.Now()) {
+				reason = "Cortafuegos temporal: QvaPay limitó las aplicaciones activas"
+			}
 			if reason == "" && consumer.offerRequirementsBlocked(task.payload.OfferUUID, time.Now()) {
 				reason = "Oferta bloqueada: requisitos de la contraparte no cumplidos"
 			}
@@ -647,9 +653,13 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 			timing := trace.snapshot(task.payload.ReceivedAt)
 			if err != nil {
 				var mutationError *qvapay.MutationError
-				if errors.As(err, &mutationError) && mutationError.Status == 403 {
+				isMutation := errors.As(err, &mutationError)
+				switch {
+				case isMutation && mutationError.Status == 403:
 					consumer.markRequirementsBlocked(task.payload.OfferUUID)
-				} else if definitiveApplyRejection(err) {
+				case isMutation && isQvaPayApplicationLimit(mutationError):
+					consumer.startApplyCooldown(time.Now(), applyLimitCooldown)
+				case definitiveApplyRejection(err):
 					consumer.markOfferRejected(task.payload.OfferUUID)
 				}
 				consumer.logger.Warn("autotrade falló", "event_id", task.eventID, "error", err,
@@ -773,6 +783,34 @@ func (consumer *hunterConsumer) ownAccountUUID(ctx context.Context) string {
 	return consumer.ownerUUID
 }
 
+func (consumer *hunterConsumer) applyCooldownActive(now time.Time) bool {
+	if consumer == nil {
+		return false
+	}
+	until := consumer.applyCooldownUntil.Load()
+	return until > 0 && now.UnixMilli() < until
+}
+
+// startApplyCooldown activa un cortafuegos temporal cuando QvaPay rechaza una
+// aplicación porque la cuenta ya tiene demasiadas ofertas activas. Evita
+// seguir creando operaciones rechazadas hasta que la plataforma libere cupo.
+func (consumer *hunterConsumer) startApplyCooldown(now time.Time, duration time.Duration) {
+	if consumer == nil || duration <= 0 {
+		return
+	}
+	until := now.Add(duration).UnixMilli()
+	for {
+		previous := consumer.applyCooldownUntil.Load()
+		if until <= previous {
+			return
+		}
+		if consumer.applyCooldownUntil.CompareAndSwap(previous, until) {
+			consumer.applyCooldownCount.Add(1)
+			return
+		}
+	}
+}
+
 // canApplyNow relee la pausa persistida y usa el snapshot de configuración
 // ya cacheado. Evita una lectura de runtime_config en el camino crítico del
 // apply; el snapshot se refresca cada 10 s y antes de cada evento.
@@ -862,6 +900,11 @@ func (consumer *hunterConsumer) consumeParsed(
 	if consumer.offerRequirementsBlocked(payload.OfferUUID, time.Now()) {
 		consumer.persistBlockedEvent(ctx, repository, event, payload,
 			"Oferta bloqueada: requisitos de la contraparte no cumplidos", postgres.NowMS())
+		return
+	}
+	if consumer.applyCooldownActive(time.Now()) {
+		consumer.persistBlockedEvent(ctx, repository, event, payload,
+			"Cortafuegos temporal: QvaPay limitó las aplicaciones activas", postgres.NowMS())
 		return
 	}
 	if !consumer.canApplyNow(ctx, payload, controlCacheTTL) {
@@ -1300,9 +1343,10 @@ func remaining(limit, used decimal.Value) decimal.Value {
 
 const (
 	controlCacheTTL       = time.Second
+	applyLimitCooldown    = 5 * time.Minute
 	controlWorkerMaxAge   = 250 * time.Millisecond
 	usageCacheTTL         = time.Second
-	exclusionCacheTTL     = time.Second
+	exclusionCacheTTL     = 30 * time.Second
 	balanceRefreshEvery   = 10 * time.Second
 	balanceRefreshTimeout = 3 * time.Second
 	fiatPublishEvery      = 5 * time.Second

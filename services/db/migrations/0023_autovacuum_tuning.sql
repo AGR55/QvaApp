@@ -26,3 +26,7 @@ ALTER TABLE shadow.qvapay_feed_forward_outbox SET (
   autovacuum_vacuum_scale_factor = 0.02,
   autovacuum_analyze_scale_factor = 0.01
 );
+ALTER TABLE shadow.core_operations SET (
+  autovacuum_vacuum_scale_factor = 0.05,
+  autovacuum_analyze_scale_factor = 0.02
+);

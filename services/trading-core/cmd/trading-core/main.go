@@ -333,6 +333,16 @@ func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "# HELP trading_core_autotrade_applied_total Aplicaciones confirmadas por el motor Go.\n")
 		fmt.Fprintf(w, "# TYPE trading_core_autotrade_applied_total counter\n")
 		fmt.Fprintf(w, "trading_core_autotrade_applied_total %d\n", a.consumer.applied.Load())
+		fmt.Fprintf(w, "# HELP trading_core_apply_cooldown_active Cortafuegos temporal de aplicaciones QvaPay activo.\n")
+		fmt.Fprintf(w, "# TYPE trading_core_apply_cooldown_active gauge\n")
+		cooldownActive := 0
+		if a.consumer.applyCooldownActive(time.Now()) {
+			cooldownActive = 1
+		}
+		fmt.Fprintf(w, "trading_core_apply_cooldown_active %d\n", cooldownActive)
+		fmt.Fprintf(w, "# HELP trading_core_apply_cooldown_total Cortafuegos temporales activados por límite de QvaPay.\n")
+		fmt.Fprintf(w, "# TYPE trading_core_apply_cooldown_total counter\n")
+		fmt.Fprintf(w, "trading_core_apply_cooldown_total %d\n", a.consumer.applyCooldownCount.Load())
 		if notifications := a.consumer.notifications; notifications != nil {
 			fmt.Fprintf(w, "# HELP trading_core_notifications_enqueued_total Avisos encolados para Telegram.\n")
 			fmt.Fprintf(w, "# TYPE trading_core_notifications_enqueued_total counter\n")

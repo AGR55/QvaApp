@@ -34,13 +34,14 @@ type CoverStore interface {
 // CoverTask es una cobertura pendiente. OperationID es también la clave
 // idempotente frente a Magda.
 type CoverTask struct {
-	OperationID string `json:"operationId"`
-	Coin        string `json:"coin"`
-	Amount      string `json:"amount"`
-	Reason      string `json:"reason"`
-	Attempts    int    `json:"attempts"`
-	NextAtMS    int64  `json:"nextAt"`
-	Alerted     bool   `json:"alerted"`
+	OperationID   string `json:"operationId"`
+	Coin          string `json:"coin"`
+	Amount        string `json:"amount"`
+	Reason        string `json:"reason"`
+	Attempts      int    `json:"attempts"`
+	NextAtMS      int64  `json:"nextAt"`
+	Alerted       bool   `json:"alerted"`
+	LastAlertAtMS int64  `json:"lastAlertAt,omitempty"`
 }
 
 type debitClient interface {
@@ -287,25 +288,49 @@ func (coverer *Coverer) attempt(ctx context.Context, task *coverState) {
 	}
 }
 
+const (
+	coverRetryMax             = 5 * time.Minute
+	coverInsufficientRetryMax = 30 * time.Minute
+	coverRealertAfter         = 6 * time.Hour
+)
+
 func (coverer *Coverer) retry(ctx context.Context, task *coverState, cause error, insufficient bool) {
+	now := coverer.now()
 	task.Attempts++
-	delay := time.Second * 2 * time.Duration(1<<min(task.Attempts-1, 7))
-	if delay > 5*time.Minute {
-		delay = 5 * time.Minute
+	maxDelay := coverRetryMax
+	if insufficient {
+		maxDelay = coverInsufficientRetryMax
 	}
-	task.NextAtMS = coverer.now().Add(delay).UnixMilli()
+	delay := time.Second * 2 * time.Duration(1<<min(task.Attempts-1, 10))
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	task.NextAtMS = now.Add(delay).UnixMilli()
+	shouldAlert := !task.Alerted || task.LastAlertAtMS == 0 ||
+		now.Sub(time.UnixMilli(task.LastAlertAtMS)) >= coverRealertAfter
+	reminder := task.Alerted
+	task.Alerted = true
+	if shouldAlert {
+		task.LastAlertAtMS = now.UnixMilli()
+	}
 	coverer.persist(ctx, task.CoverTask)
-	if !task.Alerted {
-		task.Alerted = true
-		coverer.persist(ctx, task.CoverTask)
+	if shouldAlert {
 		kind := "falló"
 		if insufficient {
 			kind = "rechazó por saldo insuficiente"
 		}
-		text := fmt.Sprintf("⚠️ Magda %s la cobertura de %s %s para la operación %s. Se reintentará automáticamente.",
-			kind, task.Amount, task.Coin, task.OperationID)
+		prefix := "⚠️"
+		if reminder {
+			prefix = "⚠️ Sigue pendiente:"
+		}
+		text := fmt.Sprintf("%s Magda %s la cobertura de %s %s para la operación %s. Se reintentará automáticamente.",
+			prefix, kind, task.Amount, task.Coin, task.OperationID)
+		key := "magda-cover:" + task.OperationID
+		if reminder {
+			key = fmt.Sprintf("magda-cover:%s:%d", task.OperationID, now.UnixMilli())
+		}
 		if coverer.notify != nil {
-			coverer.notify(ctx, text, "magda-cover:"+task.OperationID)
+			coverer.notify(ctx, text, key)
 		}
 	}
 	if coverer.logger != nil {

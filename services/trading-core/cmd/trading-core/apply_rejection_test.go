@@ -89,3 +89,26 @@ func TestRequirementsBlockedEvitaAplicarYRelectura(t *testing.T) {
 		t.Fatal("el bloqueo debería haber caducado")
 	}
 }
+
+func TestApplyCooldownActivaYExpira(t *testing.T) {
+	consumer := &hunterConsumer{}
+	now := time.UnixMilli(1_700_000_000_000)
+	if consumer.applyCooldownActive(now) {
+		t.Fatal("no debe estar activo al inicio")
+	}
+	consumer.startApplyCooldown(now, 5*time.Minute)
+	if !consumer.applyCooldownActive(now.Add(time.Minute)) {
+		t.Fatal("el cortafuegos debe estar activo durante 5 minutos")
+	}
+	if consumer.applyCooldownActive(now.Add(5 * time.Minute)) {
+		t.Fatal("el cortafuegos debe expirar")
+	}
+	if got := consumer.applyCooldownCount.Load(); got != 1 {
+		t.Fatalf("activaciones = %d, quiero 1", got)
+	}
+	// Un aviso más corto no reinicia el contador ni acorta el plazo actual.
+	consumer.startApplyCooldown(now.Add(time.Minute), time.Minute)
+	if got := consumer.applyCooldownCount.Load(); got != 1 {
+		t.Fatalf("activaciones tras extender = %d, quiero 1", got)
+	}
+}

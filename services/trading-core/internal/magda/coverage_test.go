@@ -242,3 +242,54 @@ func TestCovererDropsTaskWhenBalanceIsAlreadyCovered(t *testing.T) {
 		t.Fatalf("pendientes = %d", stats.Pending)
 	}
 }
+
+func TestCovererRealertaSiSiguePendienteYBackoffInsuficiente(t *testing.T) {
+	client := &fakeDebitClient{insufficient: true}
+	local := &fakeLocalFiat{applied: true}
+	store := &fakeCoverStore{}
+	alerts := 0
+	coverer := NewCoverer(client, local, store, nil, func(context.Context, string, string) { alerts++ })
+	now := time.UnixMilli(1_700_000_000_000)
+	coverer.now = func() time.Time { return now }
+	coverer.Cover(context.Background(), "op-realerta", "BANK_CUP", decimal.MustParse("5675"), "recuperación")
+	coverer.runDue(context.Background())
+	if alerts != 1 {
+		t.Fatalf("alertas iniciales = %d", alerts)
+	}
+	task := store.saved["op-realerta"]
+	if task.NextAtMS != now.Add(2*time.Second).UnixMilli() {
+		t.Fatalf("primer backoff = %d", task.NextAtMS-now.UnixMilli())
+	}
+	// Muchos intentos seguidos no deben superar el máximo de 30 minutos.
+	for i := 0; i < 15; i++ {
+		now = time.UnixMilli(task.NextAtMS)
+		coverer.runDue(context.Background())
+		task = store.saved["op-realerta"]
+	}
+	if got := time.UnixMilli(task.NextAtMS).Sub(now); got > coverInsufficientRetryMax || got != coverInsufficientRetryMax {
+		t.Fatalf("backoff máximo = %s, quiero %s", got, coverInsufficientRetryMax)
+	}
+	// Pasadas 6 horas sin resolverse, re-alerta una sola vez más.
+	now = time.UnixMilli(task.LastAlertAtMS).Add(coverRealertAfter + time.Second)
+	task.NextAtMS = now.UnixMilli()
+	store.saved["op-realerta"] = task
+	coverer.mu.Lock()
+	coverer.tasks["op-realerta"].NextAtMS = now.UnixMilli()
+	coverer.mu.Unlock()
+	coverer.runDue(context.Background())
+	if alerts != 2 {
+		t.Fatalf("alertas tras 6h = %d, quiero 2", alerts)
+	}
+	next := store.saved["op-realerta"]
+	if next.LastAlertAtMS <= task.LastAlertAtMS {
+		t.Fatalf("no se actualizó la última alerta: %+v", next)
+	}
+	now = now.Add(time.Hour)
+	coverer.mu.Lock()
+	coverer.tasks["op-realerta"].NextAtMS = now.UnixMilli()
+	coverer.mu.Unlock()
+	coverer.runDue(context.Background())
+	if alerts != 2 {
+		t.Fatalf("no debe realertar antes de 6h: %d", alerts)
+	}
+}
