@@ -59,6 +59,7 @@ required_paths=(
   services/db/migrations/0024_hunter_created_at_index.sql
   services/db/migrations/0025_pg_stat_statements.sql
   services/db/migrations/0026_operation_chat_watcher.sql
+  services/db/migrations/0027_offer_handoffs.sql
   services/db/audit-invariants.sqlite.sql
   parity/fixtures/replay/2026-11-12
   deploy/f3-hunter-alerts.yml
@@ -189,6 +190,7 @@ for required_member in \
   services/db/migrations/0024_hunter_created_at_index.sql \
   services/db/migrations/0025_pg_stat_statements.sql \
   services/db/migrations/0026_operation_chat_watcher.sql \
+  services/db/migrations/0027_offer_handoffs.sql \
   services/db/audit-invariants.sqlite.sql \
   parity/fixtures/replay/2026-11-12/events.ndjson \
   parity/fixtures/replay/2026-11-12/scenarios.json \

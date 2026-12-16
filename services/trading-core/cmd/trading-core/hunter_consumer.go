@@ -18,6 +18,7 @@ import (
 
 	"github.com/AGR55/QvaApp/services/shared/decimal"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/core"
+	"github.com/AGR55/QvaApp/services/trading-core/internal/handoff"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/magda"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/qvapay"
@@ -40,6 +41,7 @@ type hunterConsumer struct {
 	magda             *magda.Bridge
 	partnerFiat       partnerFiatSource
 	coverer           *magda.Coverer
+	handoff           *handoffService
 	fiatWake          chan struct{}
 	lastPublishedFiat atomic.Value
 	shadowRepo        *postgres.ShadowRepository
@@ -77,6 +79,9 @@ type hunterConsumer struct {
 
 	applyCooldownUntil atomic.Int64
 	applyCooldownCount atomic.Uint64
+
+	blockedNotifyMu sync.Mutex
+	blockedNotified map[string]time.Time
 
 	balanceMu    sync.Mutex
 	balanceValue decimal.Value
@@ -145,6 +150,7 @@ func newHunterConsumer(pool *pgxpool.Pool, logger *slog.Logger) *hunterConsumer 
 	consumer.fiatWake = make(chan struct{}, 1)
 	consumer.rejected = map[string]time.Time{}
 	consumer.requirementsBlocked = map[string]time.Time{}
+	consumer.blockedNotified = map[string]time.Time{}
 	consumer.trader = buildAutoTrader(logger)
 	consumer.notifier = newOperationNotifier()
 	consumer.notifications = newNotificationDispatcher(consumer.notifier, logger)
@@ -354,6 +360,16 @@ func (consumer *hunterConsumer) run(ctx context.Context) {
 			consumer.reconciler.coverage = coverer
 		}
 		go coverer.Run(ctx)
+		handoffService := newHandoffService(
+			consumer.magda,
+			postgres.NewOfferHandoffRepository(consumer.pool),
+			consumer.exclusions,
+			consumer.refreshExclusions,
+			consumer.notifyMagda,
+			consumer.logger,
+		)
+		consumer.handoff = handoffService
+		go handoffService.Run(ctx)
 		go consumer.runFiatPublisher(ctx)
 	}
 	go consumer.runBalanceRefresher(ctx)
@@ -622,6 +638,9 @@ func (consumer *hunterConsumer) applyWorker(ctx context.Context) {
 						consumer.markOfferRejected(task.payload.OfferUUID)
 					}
 				}
+			}
+			if reason == "" && consumer.isOfferExcluded(ctx, task.payload.OfferUUID) {
+				reason = "Oferta traspasada a Magda o excluida"
 			}
 			if reason != "" {
 				consumer.logger.Warn("apply omitido", "event_id", task.eventID,
@@ -1015,6 +1034,9 @@ func (consumer *hunterConsumer) consumeParsed(
 	if !result.Allowed {
 		consumer.blocked.Add(1)
 		consumer.persistDecisionSync(ctx, repository, event, decision)
+		if handoffReason, ok := handoffReasonForResult(result); ok {
+			consumer.notifyBlockedHandoff(ctx, payload, amount, receive, rate, handoffReason, reason)
+		}
 		return
 	}
 	consumer.allowed.Add(1)
@@ -1707,6 +1729,100 @@ func (consumer *hunterConsumer) persistBlockedEvent(
 	consumer.blocked.Add(1)
 	consumer.logger.Info("oferta no aplicable",
 		"event_id", event.EventID, "offer_uuid", payload.OfferUUID, "reason", reason)
+	if handoffReason, ok := handoff.ClassifyText(reason); ok && !consumer.isOfferExcluded(ctx, payload.OfferUUID) {
+		consumer.notifyBlockedHandoff(ctx, payload, amount, receive, rate, handoffReason, reason)
+	}
+}
+
+func handoffReasonForResult(result core.Result) (handoff.Reason, bool) {
+	codes := make([]string, 0, len(result.Checks))
+	for _, check := range result.Checks {
+		if check.Status == "fail" {
+			codes = append(codes, check.Code)
+		}
+	}
+	if reason, ok := handoff.ClassifyChecks(codes); ok {
+		return reason, true
+	}
+	return handoff.ClassifyText(strings.Join(result.Reasons, " · "))
+}
+
+const handoffNotificationTTL = 12 * time.Hour
+
+// notifyBlockedHandoff envía al operador un aviso con botón inline para
+// traspasar la oferta bloqueada a Magda. Se deduplica en memoria por oferta y
+// motivo para no convertir el camino de decisión en una fuente de ráfagas.
+func (consumer *hunterConsumer) notifyBlockedHandoff(
+	ctx context.Context,
+	payload hunterPayload,
+	amount, receive, rate decimal.Value,
+	reason handoff.Reason,
+	reasonText string,
+) {
+	if consumer == nil || consumer.handoff == nil || payload.OfferUUID == "" {
+		return
+	}
+	if consumer.notifications == nil && consumer.notifier == nil {
+		return
+	}
+	now := time.Now()
+	key := "handoff-candidate:" + payload.OfferUUID + ":" + string(reason)
+	consumer.blockedNotifyMu.Lock()
+	if expiry, ok := consumer.blockedNotified[key]; ok && now.Before(expiry) {
+		consumer.blockedNotifyMu.Unlock()
+		return
+	}
+	if len(consumer.blockedNotified) >= 1024 {
+		for existing, expiry := range consumer.blockedNotified {
+			if now.After(expiry) {
+				delete(consumer.blockedNotified, existing)
+			}
+		}
+		if len(consumer.blockedNotified) >= 1024 {
+			clear(consumer.blockedNotified)
+		}
+	}
+	consumer.blockedNotified[key] = now.Add(handoffNotificationTTL)
+	consumer.blockedNotifyMu.Unlock()
+
+	callback := "handoff:" + payload.OfferUUID + ":" + string(reason)
+	if len(callback) > 64 {
+		if consumer.logger != nil {
+			consumer.logger.Warn("no se pudo añadir botón de traspaso: callback demasiado largo",
+				"offer_uuid", payload.OfferUUID)
+		}
+		return
+	}
+	sideLabel := "Compra de QUSD"
+	if payload.Side == "sell" {
+		sideLabel = "Venta de QUSD"
+	}
+	currency := marketCurrency(payload.Coin)
+	var builder strings.Builder
+	builder.WriteString("🟡 Oferta bloqueada en QvaApply\n\n")
+	fmt.Fprintf(&builder, "🌐 Mercado: %s\n", payload.Coin)
+	fmt.Fprintf(&builder, "🧭 Lado: %s\n", sideLabel)
+	fmt.Fprintf(&builder, "💰 Importe: %s QUSD\n", amount.Format(2))
+	if receive.Sign() > 0 {
+		fmt.Fprintf(&builder, "💵 Recibirás: %s %s\n", receive.Format(2), currency)
+	}
+	if rate.Sign() > 0 {
+		fmt.Fprintf(&builder, "📈 Tasa: %s\n", rate.Compact())
+	}
+	fmt.Fprintf(&builder, "📌 Motivo: %s\n", strings.TrimSpace(reasonText))
+	fmt.Fprintf(&builder, "🆔 Oferta: %s\n", payload.OfferUUID)
+	builder.WriteString("\nPuedes pasarla a Magda para que intente tomarla con su cuenta.")
+	keyboard := NotificationKeyboard{{
+		{Text: "Pasar a Magda", CallbackData: callback},
+	}}
+	if consumer.notifications != nil {
+		consumer.notifications.EnqueueMenu(ctx, builder.String(), key, keyboard)
+		return
+	}
+	if err := consumer.notifier.SendMenu(ctx, builder.String(), key, keyboard); err != nil && consumer.logger != nil {
+		consumer.logger.Warn("no se pudo notificar oferta bloqueada para Magda",
+			"offer_uuid", payload.OfferUUID, "error", err)
+	}
 }
 
 func validateHunterPayload(payload string) error {

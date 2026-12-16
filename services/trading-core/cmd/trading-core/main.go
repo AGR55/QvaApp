@@ -24,6 +24,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/AGR55/QvaApp/services/trading-core/internal/handoff"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/magda"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/postgres"
 	"github.com/AGR55/QvaApp/services/trading-core/internal/platform/shadow"
@@ -44,6 +45,8 @@ type config struct {
 	// IngestToken autoriza el camino directo hunter → core. Vacío lo desactiva.
 	IngestToken   string
 	IngestEnabled bool
+	// InternalToken autoriza llamadas internas edge → core (traspasos).
+	InternalToken string
 }
 
 // loadConfig lee la configuración exclusivamente del entorno.
@@ -69,6 +72,7 @@ func loadConfig() (config, error) {
 	}
 	cfg.IngestToken = strings.TrimSpace(os.Getenv("HUNTER_FEED_TOKEN"))
 	cfg.IngestEnabled = cfg.IngestToken != ""
+	cfg.InternalToken = strings.TrimSpace(os.Getenv("NOTIFIER_INTERNAL_TOKEN"))
 	if raw := strings.TrimSpace(os.Getenv("CORE_INGEST_ENABLED")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)
 		if err != nil {
@@ -225,6 +229,7 @@ func newHandler(
 	mux.HandleFunc("GET /readyz", a.handleReadyz)
 	mux.HandleFunc("GET /metrics", a.handleMetrics)
 	mux.HandleFunc("POST /internal/candidates", a.handleCandidate)
+	mux.HandleFunc("POST /internal/handoffs", a.handleHandoff)
 	mux.HandleFunc("/", a.handleNotFound)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -343,6 +348,21 @@ func (a *app) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "# HELP trading_core_apply_cooldown_total Cortafuegos temporales activados por límite de QvaPay.\n")
 		fmt.Fprintf(w, "# TYPE trading_core_apply_cooldown_total counter\n")
 		fmt.Fprintf(w, "trading_core_apply_cooldown_total %d\n", a.consumer.applyCooldownCount.Load())
+		if handoffs := a.consumer.handoff; handoffs != nil {
+			stats := handoffs.Stats()
+			fmt.Fprintf(w, "# HELP trading_core_handoffs_created_total Traspasos creados hacia Magda.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_handoffs_created_total counter\n")
+			fmt.Fprintf(w, "trading_core_handoffs_created_total %d\n", stats.Created)
+			fmt.Fprintf(w, "# HELP trading_core_handoffs_applied_total Traspasos aplicados por Magda.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_handoffs_applied_total counter\n")
+			fmt.Fprintf(w, "trading_core_handoffs_applied_total %d\n", stats.Applied)
+			fmt.Fprintf(w, "# HELP trading_core_handoffs_failed_total Traspasos rechazados o fallidos en Magda.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_handoffs_failed_total counter\n")
+			fmt.Fprintf(w, "trading_core_handoffs_failed_total %d\n", stats.Failed)
+			fmt.Fprintf(w, "# HELP trading_core_handoff_poll_errors_total Errores consultando estado de traspasos.\n")
+			fmt.Fprintf(w, "# TYPE trading_core_handoff_poll_errors_total counter\n")
+			fmt.Fprintf(w, "trading_core_handoff_poll_errors_total %d\n", stats.PollErrors)
+		}
 		if notifications := a.consumer.notifications; notifications != nil {
 			fmt.Fprintf(w, "# HELP trading_core_notifications_enqueued_total Avisos encolados para Telegram.\n")
 			fmt.Fprintf(w, "# TYPE trading_core_notifications_enqueued_total counter\n")
@@ -464,6 +484,73 @@ func (a *app) handleCandidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+}
+
+const handoffMaxBody = 4 << 10
+
+// handleHandoff recibe de edge la orden de traspasar una oferta bloqueada a
+// Magda. El token interno nunca se registra y el trabajo de red lo hace el
+// handoffService con el socket y los tokens del puente.
+func (a *app) handleHandoff(w http.ResponseWriter, r *http.Request) {
+	if a.consumer == nil || a.consumer.handoff == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "handoff_unavailable"})
+		return
+	}
+	if a.cfg.InternalToken == "" || subtle.ConstantTimeCompare(
+		[]byte(r.Header.Get("X-Internal-Token")), []byte(a.cfg.InternalToken),
+	) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"status": "unauthorized"})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, handoffMaxBody+1))
+	if err != nil || len(body) > handoffMaxBody {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"status": "bad_request"})
+		return
+	}
+	var request struct {
+		OfferUUID string `json:"offerUuid"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Solicitud inválida."})
+		return
+	}
+	request.OfferUUID = strings.TrimSpace(request.OfferUUID)
+	if request.OfferUUID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Falta offerUuid."})
+		return
+	}
+	if request.Reason != "" {
+		if _, ok := handoff.ParseReason(request.Reason); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Motivo de traspaso inválido."})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	row, err := a.consumer.handoff.Create(ctx, request.OfferUUID, request.Reason)
+	if err != nil {
+		if errors.Is(err, postgres.ErrOfferHandoffCandidateNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "No hay una oferta candidata bloqueada para ese UUID."})
+			return
+		}
+		if a.consumer.logger != nil {
+			a.consumer.logger.Warn("crear traspaso a Magda falló",
+				"offer_uuid", request.OfferUUID, "error", err)
+		}
+		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "No se pudo crear el traspaso en Magda."})
+		return
+	}
+	message := "Oferta pasada a Magda"
+	if row.Status == "failed" {
+		message = "Magda no pudo aplicar la oferta."
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+		"offerUuid": row.OfferUUID, "coin": row.Coin, "amount": row.Amount,
+		"receive": row.Receive, "rate": row.Rate, "reason": row.Reason,
+		"requestedAmount": row.RequestedAmount, "status": row.Status,
+		"orderUuid": row.OrderUUID, "error": row.Error, "message": message,
+	}})
 }
 
 func (a *app) handleNotFound(w http.ResponseWriter, _ *http.Request) {

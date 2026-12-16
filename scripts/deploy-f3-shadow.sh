@@ -111,12 +111,13 @@ autovacuum_tuning_migration_file="$release_dir/services/db/migrations/0023_autov
 hunter_created_at_index_migration_file="$release_dir/services/db/migrations/0024_hunter_created_at_index.sql"
 pg_stat_statements_migration_file="$release_dir/services/db/migrations/0025_pg_stat_statements.sql"
 operation_chat_watcher_migration_file="$release_dir/services/db/migrations/0026_operation_chat_watcher.sql"
+offer_handoffs_migration_file="$release_dir/services/db/migrations/0027_offer_handoffs.sql"
 if [[ ! -f $compose_file || ! -f $release_dir/services/trading-core/Dockerfile.binary ]]; then
   echo "El archivo de release no contiene el despliegue F3 esperado." >&2
   exit 2
 fi
-if [[ ! -f $migration_file || ! -f $invariants_migration_file || ! -f $soak_migration_file || ! -f $qvapay_migration_file || ! -f $offers_migration_file || ! -f $hunter_migration_file || ! -f $hunter_events_migration_file || ! -f $hunter_source_migration_file || ! -f $core_decisions_migration_file || ! -f $core_executions_migration_file || ! -f $core_operations_migration_file || ! -f $push_subscriptions_migration_file || ! -f $transactions_migration_file || ! -f $runtime_config_migration_file || ! -f $service_delivery_migration_file || ! -f $core_operations_offer_migration_file || ! -f $fiat_ledger_balance_migration_file || ! -f $core_decisions_audit_index_migration_file || ! -f $retention_indexes_migration_file || ! -f $autovacuum_tuning_migration_file || ! -f $hunter_created_at_index_migration_file || ! -f $pg_stat_statements_migration_file || ! -f $operation_chat_watcher_migration_file ]]; then
-  echo "El release no contiene las migraciones shadow 0004/0005/0006/0007/0008/0009/0010/0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021/0022/0023/0024/0025/0026." >&2
+if [[ ! -f $migration_file || ! -f $invariants_migration_file || ! -f $soak_migration_file || ! -f $qvapay_migration_file || ! -f $offers_migration_file || ! -f $hunter_migration_file || ! -f $hunter_events_migration_file || ! -f $hunter_source_migration_file || ! -f $core_decisions_migration_file || ! -f $core_executions_migration_file || ! -f $core_operations_migration_file || ! -f $push_subscriptions_migration_file || ! -f $transactions_migration_file || ! -f $runtime_config_migration_file || ! -f $service_delivery_migration_file || ! -f $core_operations_offer_migration_file || ! -f $fiat_ledger_balance_migration_file || ! -f $core_decisions_audit_index_migration_file || ! -f $retention_indexes_migration_file || ! -f $autovacuum_tuning_migration_file || ! -f $hunter_created_at_index_migration_file || ! -f $pg_stat_statements_migration_file || ! -f $operation_chat_watcher_migration_file || ! -f $offer_handoffs_migration_file ]]; then
+  echo "El release no contiene las migraciones shadow 0004/0005/0006/0007/0008/0009/0010/0011/0012/0013/0014/0015/0016/0017/0018/0019/0020/0021/0022/0023/0024/0025/0026/0027." >&2
   exit 2
 fi
 
@@ -473,10 +474,14 @@ PY
     existing_core_dry=$(sed -n 's/^CORE_AUTOTRADE_DRY_RUN=//p' "$core_env" 2>/dev/null | tail -1 | tr -d '\r')
     existing_core_dry=${existing_core_dry:-true}
     magda_token=""
+    magda_read_token=""
     if [[ -r /opt/magda-bot/.env ]]; then
       magda_token=$(sed -n 's/^[[:space:]]*MAGDA_BRIDGE_TOKEN=//p' /opt/magda-bot/.env | tail -n 1 | tr -d '\r')
       magda_token=${magda_token#\"}
       magda_token=${magda_token%\"}
+      magda_read_token=$(sed -n 's/^[[:space:]]*MAGDA_BRIDGE_READ_TOKEN=//p' /opt/magda-bot/.env | tail -n 1 | tr -d '\r')
+      magda_read_token=${magda_read_token#\"}
+      magda_read_token=${magda_read_token%\"}
     fi
     temporary_core=$(mktemp "$app_root/core.env.XXXXXX")
     {
@@ -493,6 +498,9 @@ PY
       if [[ -n $magda_token ]]; then
         printf 'MAGDA_BRIDGE_TOKEN=%s\n' "$magda_token"
       fi
+      if [[ -n $magda_read_token ]]; then
+        printf 'MAGDA_BRIDGE_READ_TOKEN=%s\n' "$magda_read_token"
+      fi
       printf 'MAGDA_BRIDGE_POLL_MS=%s\n' "${MAGDA_BRIDGE_POLL_MS:-1000}"
       printf 'MAGDA_BRIDGE_STALE_MS=%s\n' "${MAGDA_BRIDGE_STALE_MS:-30000}"
     } > "$temporary_core"
@@ -500,7 +508,7 @@ PY
     mv -f "$temporary_core" "$core_env"
     export F3_CORE_ENV="$core_env"
     hunter_enabled=true
-    unset local_key encrypted_token encrypted_app_id encrypted_app_secret edge_password trusted_origin hunter_feed_secret magda_token
+    unset local_key encrypted_token encrypted_app_id encrypted_app_secret edge_password trusted_origin hunter_feed_secret magda_token magda_read_token
   fi
 fi
 # El notifier necesita Telegram y credenciales de panel para el bot. Se

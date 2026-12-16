@@ -850,6 +850,13 @@ func (runtime *telegramRuntime) handleCallback(
 	case "nav:coop":
 		return runtime.cooperativePanel(ctx)
 	}
+	if strings.HasPrefix(data, handoffCallbackPrefix) {
+		offerUUID, reason, ok := parseHandoffCallback(data)
+		if !ok {
+			return "❌ Acción de traspaso inválida.", nil
+		}
+		return runtime.handoffOffer(ctx, offerUUID, reason)
+	}
 	if strings.HasPrefix(data, "price:") {
 		return runtime.handlePriceAlertCallback(ctx, chat, data, messageID)
 	}

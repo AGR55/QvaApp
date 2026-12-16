@@ -150,3 +150,19 @@ func (repository *OfferExclusionRepository) AllowOffer(
 		offerExclusionPrefix+strings.TrimSpace(offerUUID))
 	return err
 }
+
+// AllowOfferBySource elimina la exclusión solo si pertenece a la fuente
+// indicada. Un traspaso fallido no debe borrar una cancelación manual previa.
+func (repository *OfferExclusionRepository) AllowOfferBySource(
+	ctx context.Context,
+	offerUUID, source string,
+) error {
+	if repository == nil || repository.pool == nil {
+		return errors.New("offer exclusions: repositorio sin pool")
+	}
+	_, err := repository.pool.Exec(ctx, `
+		DELETE FROM shadow.runtime_settings
+		WHERE key = $1 AND value->>'source' = $2`,
+		offerExclusionPrefix+strings.TrimSpace(offerUUID), strings.TrimSpace(source))
+	return err
+}

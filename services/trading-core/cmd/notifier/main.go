@@ -306,9 +306,10 @@ type service struct {
 }
 
 type notifyRequest struct {
-	Text      string `json:"text"`
-	ChatID    string `json:"chatId"`
-	DedupeKey string `json:"dedupeKey"`
+	Text      string                  `json:"text"`
+	ChatID    string                  `json:"chatId"`
+	DedupeKey string                  `json:"dedupeKey"`
+	Keyboard  notifier.InlineKeyboard `json:"keyboard,omitempty"`
 }
 
 func (service *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -436,7 +437,12 @@ func (service *service) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	sendErr := service.client.SendMessage(ctx, chatID, request.Text)
+	var sendErr error
+	if len(request.Keyboard) > 0 {
+		sendErr = service.client.SendMenu(ctx, chatID, request.Text, request.Keyboard)
+	} else {
+		sendErr = service.client.SendMessage(ctx, chatID, request.Text)
+	}
 	cancel()
 	elapsed := time.Since(started)
 	service.sendMS.Add(uint64(elapsed.Milliseconds()))

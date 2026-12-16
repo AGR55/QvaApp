@@ -288,6 +288,8 @@ services:
       - /migrations/0025_pg_stat_statements.sql
       - -f
       - /migrations/0026_operation_chat_watcher.sql
+      - -f
+      - /migrations/0027_offer_handoffs.sql
     networks:
       - shadow
     read_only: true

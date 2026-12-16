@@ -18,9 +18,21 @@ type notificationSender interface {
 	Send(ctx context.Context, text, key string) error
 }
 
+type NotificationButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
+type NotificationKeyboard [][]NotificationButton
+
+type menuNotificationSender interface {
+	SendMenu(ctx context.Context, text, key string, keyboard NotificationKeyboard) error
+}
+
 type notificationJob struct {
 	text     string
 	key      string
+	keyboard NotificationKeyboard
 	queuedAt time.Time
 }
 
@@ -69,11 +81,20 @@ func (dispatcher *notificationDispatcher) Run(ctx context.Context) {
 // Enqueue acepta un aviso sin esperar al envío. Si la cola está llena aplica
 // contrapresión hasta que haya hueco o termine el contexto del servicio.
 func (dispatcher *notificationDispatcher) Enqueue(ctx context.Context, text, key string) {
+	dispatcher.EnqueueMenu(ctx, text, key, nil)
+}
+
+// EnqueueMenu encola un aviso con botones inline sin bloquear al productor.
+func (dispatcher *notificationDispatcher) EnqueueMenu(
+	ctx context.Context,
+	text, key string,
+	keyboard NotificationKeyboard,
+) {
 	if dispatcher == nil || strings.TrimSpace(text) == "" {
 		return
 	}
 	dispatcher.enqueued.Add(1)
-	job := notificationJob{text: text, key: key, queuedAt: time.Now()}
+	job := notificationJob{text: text, key: key, keyboard: keyboard, queuedAt: time.Now()}
 	select {
 	case dispatcher.queue <- job:
 	case <-ctx.Done():
@@ -93,7 +114,15 @@ func (dispatcher *notificationDispatcher) deliver(ctx context.Context, job notif
 deliveries:
 	for attempt := 1; attempt <= notificationAttempts; attempt++ {
 		sendCtx, cancel := context.WithTimeout(ctx, notificationSendTTL)
-		lastErr = dispatcher.sender.Send(sendCtx, job.text, job.key)
+		if len(job.keyboard) > 0 {
+			if menuSender, ok := dispatcher.sender.(menuNotificationSender); ok {
+				lastErr = menuSender.SendMenu(sendCtx, job.text, job.key, job.keyboard)
+			} else {
+				lastErr = dispatcher.sender.Send(sendCtx, job.text, job.key)
+			}
+		} else {
+			lastErr = dispatcher.sender.Send(sendCtx, job.text, job.key)
+		}
 		cancel()
 		if lastErr == nil {
 			elapsed := time.Since(started)

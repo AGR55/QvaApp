@@ -235,6 +235,22 @@ func (bridge *Bridge) PublishOwnFiat(
 	return nil
 }
 
+// CreateHandoff delega en el cliente HTTP del puente.
+func (bridge *Bridge) CreateHandoff(ctx context.Context, handoff Handoff) (Handoff, error) {
+	if bridge == nil || bridge.client == nil {
+		return Handoff{}, ErrBridgeDisabled
+	}
+	return bridge.client.CreateHandoff(ctx, handoff)
+}
+
+// GetHandoff consulta el estado de un traspaso en Magda.
+func (bridge *Bridge) GetHandoff(ctx context.Context, offerUUID string) (Handoff, error) {
+	if bridge == nil || bridge.client == nil {
+		return Handoff{}, ErrBridgeDisabled
+	}
+	return bridge.client.GetHandoff(ctx, offerUUID)
+}
+
 // Debit delega en el cliente. La cobertura lo usa con su propia clave
 // idempotente y su propio backoff.
 func (bridge *Bridge) Debit(

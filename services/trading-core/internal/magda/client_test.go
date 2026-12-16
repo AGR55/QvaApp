@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,17 +16,27 @@ import (
 )
 
 type bridgeServer struct {
-	mu          sync.Mutex
-	fiatCalls   int
-	debitCalls  int
-	publishBody map[string]any
-	debitStatus int
+	mu           sync.Mutex
+	fiatCalls    int
+	debitCalls   int
+	publishBody  map[string]any
+	debitStatus  int
+	handoffs     map[string]map[string]any
+	handoffPosts int
+	handoffGets  int
+	lastAuth     string
 }
 
 func (server *bridgeServer) handler(t *testing.T) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer token-de-prueba" {
+		auth := r.Header.Get("Authorization")
+		server.mu.Lock()
+		server.lastAuth = auth
+		server.mu.Unlock()
+		allowed := auth == "Bearer token-de-prueba" ||
+			(r.Method == http.MethodGet && auth == "Bearer token-read")
+		if !allowed {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -67,7 +78,50 @@ func (server *bridgeServer) handler(t *testing.T) http.Handler {
 			server.publishBody = body
 			server.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+		case "/api/bridge/v1/handoffs":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			offerUUID, _ := body["offerUuid"].(string)
+			server.mu.Lock()
+			if server.handoffs == nil {
+				server.handoffs = map[string]map[string]any{}
+			}
+			server.handoffPosts++
+			stored, exists := server.handoffs[offerUUID]
+			if !exists {
+				stored = map[string]any{
+					"offerUuid": offerUUID,
+					"coin":      body["coin"],
+					"amount":    body["amount"],
+					"receive":   body["receive"],
+					"rate":      body["rate"],
+					"reason":    body["reason"],
+					"status":    "pending",
+					"error":     nil,
+				}
+				server.handoffs[offerUUID] = stored
+			}
+			server.mu.Unlock()
+			writeJSON(t, w, map[string]any{"data": stored})
 		default:
+			if strings.HasPrefix(r.URL.Path, "/api/bridge/v1/handoffs/") {
+				offerUUID := strings.TrimPrefix(r.URL.Path, "/api/bridge/v1/handoffs/")
+				server.mu.Lock()
+				server.handoffGets++
+				stored, ok := server.handoffs[offerUUID]
+				server.mu.Unlock()
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "Traspaso no encontrado"})
+					return
+				}
+				writeJSON(t, w, map[string]any{"data": stored})
+				return
+			}
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
@@ -183,13 +237,80 @@ func TestClientPublishesOwnFiat(t *testing.T) {
 	}
 }
 
+func TestClientCreatesGetHandoffAndUsesReadToken(t *testing.T) {
+	fake := &bridgeServer{}
+	socket := startUnixBridge(t, fake.handler(t))
+	config := testConfig(socket)
+	config.ReadToken = "token-read"
+	client := NewClient(config)
+	ctx := context.Background()
+	created, err := client.CreateHandoff(ctx, Handoff{
+		OfferUUID: "offer-handoff-1", Coin: "bank_cup",
+		Amount: decimal.MustParse("50"), Receive: decimal.MustParse("57500"),
+		Rate: decimal.MustParse("1150"), Reason: HandoffReasonFiatInsufficient,
+		RequestedAmount: decimal.MustParse("50"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Status != "pending" || created.OfferUUID != "offer-handoff-1" ||
+		created.Amount.Cmp(decimal.MustParse("50")) != 0 {
+		t.Fatalf("created = %+v", created)
+	}
+	again, err := client.CreateHandoff(ctx, Handoff{
+		OfferUUID: "offer-handoff-1", Coin: "BANK_CUP",
+		Amount: decimal.MustParse("50"), Reason: HandoffReasonManual,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Status != "pending" || fake.handoffPosts != 2 {
+		t.Fatalf("again=%+v posts=%d", again, fake.handoffPosts)
+	}
+	got, err := client.GetHandoff(ctx, "offer-handoff-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.OfferUUID != "offer-handoff-1" || got.Status != "pending" || fake.handoffGets != 1 {
+		t.Fatalf("got=%+v gets=%d", got, fake.handoffGets)
+	}
+	if fake.lastAuth != "Bearer token-de-prueba" {
+		t.Fatalf("GET handoff auth = %q, quiero token de escritura del puente", fake.lastAuth)
+	}
+	if _, err := client.GetHandoff(ctx, "no-existe"); !errors.Is(err, ErrHandoffNotFound) {
+		t.Fatalf("err = %v, quiero ErrHandoffNotFound", err)
+	}
+}
+
+func TestClientHandoffFallsBackToTCP(t *testing.T) {
+	fake := &bridgeServer{}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: fake.handler(t)}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	config := testConfig(filepath.Join(t.TempDir(), "no-existe.sock"))
+	config.TCPAddress = listener.Addr().String()
+	client := NewClient(config)
+	created, err := client.CreateHandoff(context.Background(), Handoff{
+		OfferUUID: "offer-tcp", Coin: "CLASICA",
+		Amount: decimal.MustParse("10"), Reason: HandoffReasonLimitExceeded,
+	})
+	if err != nil || created.Status != "pending" || created.OfferUUID != "offer-tcp" {
+		t.Fatalf("created=%+v err=%v", created, err)
+	}
+}
+
 func TestConfigFromEnvUsesContractDefaults(t *testing.T) {
-	values := map[string]string{"MAGDA_BRIDGE_TOKEN": " secreto "}
+	values := map[string]string{"MAGDA_BRIDGE_TOKEN": " secreto ", "MAGDA_BRIDGE_READ_TOKEN": " lectura "}
 	config, err := ConfigFromEnv(func(key string) string { return values[key] })
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !config.Enabled() || config.Socket != DefaultSocket ||
+	if !config.Enabled() || config.Token != "secreto" || config.ReadToken != "lectura" ||
+		config.Socket != DefaultSocket ||
 		config.PollInterval != time.Second || config.StaleAfter != 30*time.Second ||
 		config.TCPAddress != DefaultTCP {
 		t.Fatalf("config = %+v", config)
@@ -203,5 +324,19 @@ func TestConfigFromEnvUsesContractDefaults(t *testing.T) {
 	values["MAGDA_BRIDGE_POLL_MS"] = "0"
 	if _, err := ConfigFromEnv(func(key string) string { return values[key] }); err == nil {
 		t.Fatal("se esperaba error de configuración")
+	}
+}
+
+func TestClientFiatUsesConfiguredReadToken(t *testing.T) {
+	fake := &bridgeServer{}
+	socket := startUnixBridge(t, fake.handler(t))
+	config := testConfig(socket)
+	config.ReadToken = "token-read"
+	client := NewClient(config)
+	if _, err := client.Fiat(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fake.lastAuth != "Bearer token-read" {
+		t.Fatalf("GET fiat auth = %q, quiero el token de lectura", fake.lastAuth)
 	}
 }

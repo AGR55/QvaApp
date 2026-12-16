@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -38,12 +39,21 @@ var (
 	ErrInsufficientFiat = errors.New("magda: saldo fiat insuficiente")
 	// ErrBridgeDisabled indica que no hay cliente Magda configurado.
 	ErrBridgeDisabled = errors.New("magda: puente deshabilitado")
+	// ErrHandoffNotFound indica que Magda no conoce el traspaso consultado.
+	ErrHandoffNotFound = errors.New("magda: traspaso no encontrado")
+)
+
+const (
+	HandoffReasonFiatInsufficient = "fiat_insufficient"
+	HandoffReasonLimitExceeded    = "limit_exceeded"
+	HandoffReasonManual           = "manual"
 )
 
 // Config agrupa la configuración del puente.
 type Config struct {
 	Socket       string
 	Token        string
+	ReadToken    string
 	TCPAddress   string
 	PollInterval time.Duration
 	StaleAfter   time.Duration
@@ -60,6 +70,7 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	config := Config{
 		Socket:       strings.TrimSpace(getenv("MAGDA_BRIDGE_SOCKET")),
 		Token:        strings.TrimSpace(getenv("MAGDA_BRIDGE_TOKEN")),
+		ReadToken:    strings.TrimSpace(getenv("MAGDA_BRIDGE_READ_TOKEN")),
 		TCPAddress:   DefaultTCP,
 		PollInterval: DefaultPollMS * time.Millisecond,
 		StaleAfter:   DefaultStaleMS * time.Millisecond,
@@ -86,9 +97,10 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 
 // Client es el cliente HTTP del puente. Nunca registra ni expone el token.
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL   string
+	token     string
+	readToken string
+	http      *http.Client
 }
 
 // NewClient construye un cliente que intenta el socket Unix y, si no puede
@@ -126,9 +138,10 @@ func NewClient(config Config) *Client {
 		ForceAttemptHTTP2:   false,
 	}
 	return &Client{
-		baseURL: "http://magda-bridge",
-		token:   strings.TrimSpace(config.Token),
-		http:    &http.Client{Transport: transport, Timeout: 2 * time.Second},
+		baseURL:   "http://magda-bridge",
+		token:     strings.TrimSpace(config.Token),
+		readToken: strings.TrimSpace(config.ReadToken),
+		http:      &http.Client{Transport: transport, Timeout: 2 * time.Second},
 	}
 }
 
@@ -167,7 +180,7 @@ type fiatBalanceJSON struct {
 // Fiat lee la foto actual. No se usa en el camino caliente.
 func (client *Client) Fiat(ctx context.Context) (Snapshot, error) {
 	var response fiatResponse
-	if err := client.doJSON(ctx, http.MethodGet, "/api/bridge/v1/fiat", nil, &response); err != nil {
+	if err := client.doJSONWithToken(ctx, http.MethodGet, "/api/bridge/v1/fiat", nil, &response, client.readTokenOrWrite()); err != nil {
 		return Snapshot{}, err
 	}
 	snapshot := Snapshot{
@@ -256,6 +269,135 @@ func (client *Client) Debit(
 	return result, nil
 }
 
+// Handoff es un traspaso de oferta de QvaApply a Magda. Las cantidades usan
+// decimal.Value para conservar la precisión del contrato.
+type Handoff struct {
+	OfferUUID       string
+	Coin            string
+	Amount          decimal.Value
+	Receive         decimal.Value
+	Rate            decimal.Value
+	Reason          string
+	RequestedAmount decimal.Value
+	Status          string
+	OrderUUID       string
+	Error           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type handoffJSON struct {
+	OfferUUID       string  `json:"offerUuid"`
+	Coin            string  `json:"coin"`
+	Amount          string  `json:"amount"`
+	Receive         *string `json:"receive"`
+	Rate            *string `json:"rate"`
+	Reason          string  `json:"reason"`
+	RequestedAmount *string `json:"requestedAmount"`
+	Status          string  `json:"status"`
+	OrderUUID       *string `json:"orderUuid"`
+	Error           *string `json:"error"`
+	CreatedAt       string  `json:"createdAt"`
+	UpdatedAt       string  `json:"updatedAt"`
+}
+
+type handoffResponse struct {
+	Data handoffJSON `json:"data"`
+}
+
+func (client *Client) readTokenOrWrite() string {
+	if client != nil && client.readToken != "" {
+		return client.readToken
+	}
+	if client == nil {
+		return ""
+	}
+	return client.token
+}
+
+// CreateHandoff registra una oferta para que la aplique Magda. Usa el token de
+// escritura y es idempotente por offerUuid en el lado de Magda.
+func (client *Client) CreateHandoff(ctx context.Context, handoff Handoff) (Handoff, error) {
+	offerUUID := strings.TrimSpace(handoff.OfferUUID)
+	coin := strings.ToUpper(strings.TrimSpace(handoff.Coin))
+	reason := strings.TrimSpace(handoff.Reason)
+	if reason == "" {
+		reason = HandoffReasonManual
+	}
+	if offerUUID == "" || coin == "" || handoff.Amount.Sign() <= 0 {
+		return Handoff{}, errors.New("magda: traspaso sin oferta, moneda o importe")
+	}
+	requested := handoff.RequestedAmount
+	if requested.Sign() <= 0 {
+		requested = handoff.Amount
+	}
+	body := map[string]any{
+		"offerUuid":       offerUUID,
+		"coin":            coin,
+		"amount":          handoff.Amount.Format(8),
+		"reason":          reason,
+		"requestedAmount": requested.Format(8),
+	}
+	if handoff.Receive.Sign() > 0 {
+		body["receive"] = handoff.Receive.Format(8)
+	}
+	if handoff.Rate.Sign() > 0 {
+		body["rate"] = handoff.Rate.Format(8)
+	}
+	var response handoffResponse
+	if err := client.doJSON(ctx, http.MethodPost, "/api/bridge/v1/handoffs", body, &response); err != nil {
+		return Handoff{}, err
+	}
+	return handoffFromJSON(response.Data), nil
+}
+
+// GetHandoff consulta el estado actual de un traspaso por UUID de oferta.
+func (client *Client) GetHandoff(ctx context.Context, offerUUID string) (Handoff, error) {
+	offerUUID = strings.TrimSpace(offerUUID)
+	if offerUUID == "" {
+		return Handoff{}, errors.New("magda: consulta de traspaso sin oferta")
+	}
+	var response handoffResponse
+	path := "/api/bridge/v1/handoffs/" + url.PathEscape(offerUUID)
+	// El contrato de handoffs usa el token de escritura del puente.
+	if err := client.doJSON(ctx, http.MethodGet, path, nil, &response); err != nil {
+		var httpErr *HTTPError
+		if errors.As(err, &httpErr) && httpErr.Status == http.StatusNotFound {
+			return Handoff{}, ErrHandoffNotFound
+		}
+		return Handoff{}, err
+	}
+	return handoffFromJSON(response.Data), nil
+}
+
+func handoffFromJSON(item handoffJSON) Handoff {
+	handoff := Handoff{
+		OfferUUID: strings.TrimSpace(item.OfferUUID),
+		Coin:      strings.ToUpper(strings.TrimSpace(item.Coin)),
+		Amount:    parseDecimalOrZero(item.Amount),
+		Reason:    strings.TrimSpace(item.Reason),
+		Status:    strings.ToLower(strings.TrimSpace(item.Status)),
+		CreatedAt: parseTime(item.CreatedAt),
+		UpdatedAt: parseTime(item.UpdatedAt),
+	}
+	if item.Receive != nil {
+		handoff.Receive = parseDecimalOrZero(*item.Receive)
+	}
+	if item.Rate != nil {
+		handoff.Rate = parseDecimalOrZero(*item.Rate)
+	}
+	if item.RequestedAmount != nil {
+		handoff.RequestedAmount = parseDecimalOrZero(*item.RequestedAmount)
+	}
+	if item.OrderUUID != nil {
+		handoff.OrderUUID = strings.TrimSpace(*item.OrderUUID)
+	}
+	if item.Error != nil {
+		handoff.Error = strings.TrimSpace(*item.Error)
+	}
+	return handoff
+}
+
 // PublishOwnFiat publica la foto del fiat propio para el panel de Magda.
 func (client *Client) PublishOwnFiat(
 	ctx context.Context,
@@ -293,6 +435,19 @@ func (client *Client) doJSON(
 	body any,
 	out any,
 ) error {
+	if client == nil {
+		return errors.New("magda: cliente no configurado")
+	}
+	return client.doJSONWithToken(ctx, method, path, body, out, client.token)
+}
+
+func (client *Client) doJSONWithToken(
+	ctx context.Context,
+	method, path string,
+	body any,
+	out any,
+	token string,
+) error {
 	if client == nil || client.http == nil {
 		return errors.New("magda: cliente no configurado")
 	}
@@ -312,8 +467,8 @@ func (client *Client) doJSON(
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	if client.token != "" {
-		request.Header.Set("Authorization", "Bearer "+client.token)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	response, err := client.http.Do(request)
 	if err != nil {

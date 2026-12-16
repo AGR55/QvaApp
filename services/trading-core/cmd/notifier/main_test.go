@@ -38,6 +38,16 @@ func TestNotifyDryRunAndDedupe(t *testing.T) {
 	}
 }
 
+func TestNotifyDryRunAcceptsKeyboard(t *testing.T) {
+	handler := testService()
+	payload := []byte(`{"text":"oferta bloqueada","dedupeKey":"handoff-key","keyboard":[[{"text":"Pasar a Magda","callback_data":"handoff:offer-1:fiat_insufficient"}]]}`)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, notifyHTTPRequest(payload))
+	if recorder.Code != http.StatusAccepted {
+		t.Fatalf("status = %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
 func TestNotifyRequiresInternalToken(t *testing.T) {
 	service := testService()
 	service.cfg.InternalKey = "secret"

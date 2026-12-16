@@ -32,10 +32,30 @@ func newOperationNotifier() *operationNotifier {
 }
 
 func (notifier *operationNotifier) Send(ctx context.Context, text, key string) error {
+	return notifier.send(ctx, text, key, nil)
+}
+
+func (notifier *operationNotifier) SendMenu(
+	ctx context.Context,
+	text, key string,
+	keyboard NotificationKeyboard,
+) error {
+	return notifier.send(ctx, text, key, keyboard)
+}
+
+func (notifier *operationNotifier) send(
+	ctx context.Context,
+	text, key string,
+	keyboard NotificationKeyboard,
+) error {
 	if notifier == nil || strings.TrimSpace(text) == "" {
 		return nil
 	}
-	payload, err := json.Marshal(map[string]string{"text": text, "dedupeKey": key})
+	body := map[string]any{"text": text, "dedupeKey": key}
+	if len(keyboard) > 0 {
+		body["keyboard"] = keyboard
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}

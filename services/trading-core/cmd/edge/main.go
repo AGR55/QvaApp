@@ -68,6 +68,8 @@ type config struct {
 	WebhookEnabled    bool
 	WebhookSecret     string
 	FiatReadToken     string
+	CoreURL           string
+	CoreToken         string
 }
 
 func main() {
@@ -144,6 +146,7 @@ func run(logger *slog.Logger) error {
 	var huntingDiagnostics *edge.HuntingDiagnosticsAPI
 	var mobileInsights *edge.MobileInsightsAPI
 	var configAdmin *edge.ConfigAdminAPI
+	var handoffAPI *edge.HandoffAPI
 	var marketSource *edge.MarketSourceAPI
 	var webExtras *edge.WebExtrasAPI
 	var marketIcons *edge.MarketIconsAPI
@@ -335,6 +338,14 @@ func run(logger *slog.Logger) error {
 				PublicPushKey: cfg.PublicPushKey,
 			}
 			if writePool != nil {
+				handoffAPI = &edge.HandoffAPI{
+					Sessions:      manager,
+					TrustedOrigin: cfg.TrustedOrigin,
+					Store:         postgres.NewOfferHandoffRepository(writePool),
+					Core: &edge.CoreHandoffClient{
+						BaseURL: cfg.CoreURL, Token: cfg.CoreToken,
+					},
+				}
 				configAdmin = &edge.ConfigAdminAPI{
 					Sessions:      manager,
 					Config:        &runtimeconfig.Repository{Pool: writePool},
@@ -509,6 +520,14 @@ func run(logger *slog.Logger) error {
 			marketSource.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == "/api/handoffs" || r.URL.Path == "/api/handoffs/candidates" {
+			if handoffAPI != nil {
+				handoffAPI.ServeHTTP(w, r)
+			} else {
+				writeEdgeUnavailable(w)
+			}
+			return
+		}
 		if configAdmin != nil {
 			switch r.URL.Path {
 			case "/api/config", "/api/config-revisions", "/api/hunting",
@@ -655,6 +674,8 @@ func loadConfig() (config, error) {
 		TrustedOrigin:   strings.TrimSpace(os.Getenv("EDGE_TRUSTED_ORIGIN")),
 		WebhookSecret:   strings.TrimSpace(os.Getenv("EDGE_QVAPAY_WEBHOOK_SECRET")),
 		FiatReadToken:   strings.TrimSpace(os.Getenv("EDGE_FIAT_READ_TOKEN")),
+		CoreURL:         envOrDefault("CORE_URL", "http://trading-core:8090"),
+		CoreToken:       strings.TrimSpace(os.Getenv("NOTIFIER_INTERNAL_TOKEN")),
 		QvaToken:        strings.TrimSpace(os.Getenv("QVA_TOKEN_CIPHERTEXT")),
 		MutationBaseURL: envOrDefault("QVAPAY_API_BASE_URL", "https://api.qvapay.com"),
 		HunterFeedURL:   envOrDefault("HUNTER_FEED_URL", "http://hunter:8091/feed"),
