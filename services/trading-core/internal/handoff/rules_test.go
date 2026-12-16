@@ -43,3 +43,18 @@ func TestClassifyText(t *testing.T) {
 		}
 	}
 }
+
+func TestSupportedMarketAndNotifyEligible(t *testing.T) {
+	if !SupportedMarket("bank_cup") || SupportedMarket("CLASICA") || SupportedMarket("ETECSA") {
+		t.Fatal("solo BANK_CUP debe estar soportado por Magda")
+	}
+	if NotifyEligible("BANK_CUP", ReasonLimitExceeded) != true {
+		t.Fatal("un límite operativo en BANK_CUP debe avisarse")
+	}
+	if NotifyEligible("BANK_CUP", ReasonFiatInsufficient) != false {
+		t.Fatal("un bloqueo por capital no debe avisarse")
+	}
+	if NotifyEligible("CLASICA", ReasonLimitExceeded) != false {
+		t.Fatal("un mercado no soportado por Magda no debe avisarse")
+	}
+}

@@ -1762,6 +1762,9 @@ func (consumer *hunterConsumer) notifyBlockedHandoff(
 	if consumer == nil || consumer.handoff == nil || payload.OfferUUID == "" {
 		return
 	}
+	if !handoff.NotifyEligible(payload.Coin, reason) {
+		return
+	}
 	if consumer.notifications == nil && consumer.notifier == nil {
 		return
 	}

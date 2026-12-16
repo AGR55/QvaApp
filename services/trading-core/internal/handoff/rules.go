@@ -29,7 +29,8 @@ func ParseReason(raw string) (Reason, bool) {
 
 // ClassifyChecks decide a partir de los códigos de comprobaciones fallidas del
 // core. Devuelve ok=false para bloqueos que no son de capital ni de una regla
-// operativa que Magda pueda asumir.
+// operativa que Magda pueda asumir. NotifyEligible filtra además los avisos
+// para que solo se notifiquen límites en mercados operados por Magda.
 func ClassifyChecks(codes []string) (Reason, bool) {
 	fiat := false
 	limit := false
@@ -53,8 +54,8 @@ func ClassifyChecks(codes []string) (Reason, bool) {
 }
 
 // ClassifyText interpreta el motivo textual de un bloqueo de dimensionado o
-// de una decisión ya persistida. Es deliberadamente conservador: solo los
-// bloqueos de capital o límites/reglas conocidos producen botón de traspaso.
+// de una decisión ya persistida. Es deliberadamente conservador; los avisos
+// finales aplican NotifyEligible para excluir capital y mercados no soportados.
 func ClassifyText(text string) (Reason, bool) {
 	normalized := strings.ToLower(strings.Join(strings.Fields(text), " "))
 	if normalized == "" {
@@ -85,6 +86,20 @@ func ClassifyText(text string) (Reason, bool) {
 		}
 	}
 	return "", false
+}
+
+// SupportedMarket indica si Magda opera actualmente el mercado. Por ahora
+// solo mueve CUP (market BANK_CUP); el resto se mantiene fuera de avisos y
+// candidatas de traspaso para no generar ruido.
+func SupportedMarket(coin string) bool {
+	return strings.EqualFold(strings.TrimSpace(coin), "BANK_CUP")
+}
+
+// NotifyEligible decide si un bloqueo amerita aviso con botón de traspaso.
+// Los bloqueos por capital (propio o de Magda) son esperados y no se
+// notifican; solo las reglas/límites operativos de un mercado soportado.
+func NotifyEligible(coin string, reason Reason) bool {
+	return SupportedMarket(coin) && reason == ReasonLimitExceeded
 }
 
 // Label devuelve la etiqueta visible del motivo para avisos y panel.

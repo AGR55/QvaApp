@@ -309,11 +309,17 @@ func (api *HandoffAPI) candidates(w http.ResponseWriter, r *http.Request) {
 	}
 	views := make([]HandoffCandidateView, 0, len(rows))
 	for _, row := range rows {
+		if !handoff.SupportedMarket(row.Coin) {
+			continue
+		}
 		suggested, ok := handoff.ClassifyText(row.Reason)
+		if row.HandoffStatus == "" && (!ok || !handoff.NotifyEligible(row.Coin, suggested)) {
+			continue
+		}
 		if !ok && row.HandoffStatus == "" {
 			continue
 		}
-		eligible := ok && row.HandoffStatus == ""
+		eligible := ok && row.HandoffStatus == "" && handoff.NotifyEligible(row.Coin, suggested)
 		views = append(views, HandoffCandidateView{
 			OfferUUID: row.OfferUUID, EventID: row.EventID, Coin: row.Coin, Side: row.Side,
 			Amount: row.Amount, Receive: row.Receive, Rate: row.Rate, Reason: row.Reason,

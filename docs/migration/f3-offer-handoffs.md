@@ -6,10 +6,12 @@ excluida para que un nuevo evento no la vuelva a intentar.
 
 ## Flujo
 
-1. `trading-core` clasifica el bloqueo (`fiat_insufficient`,
-   `limit_exceeded`). Solo los bloqueos de capital o límites/reglas generan un
-   aviso con botón inline **Pasar a Magda** en Telegram y una tarjeta en la
-   sección **Pasar a Magda** del panel.
+1. `trading-core` clasifica el bloqueo. Solo los límites/reglas operativas
+   (`limit_exceeded`) en mercados que Magda opera actualmente (`BANK_CUP`/CUP)
+   generan un aviso con botón inline **Pasar a Magda** en Telegram y una
+   tarjeta en la sección **Pasar a Magda** del panel. Los bloqueos por falta de
+   capital (propio o de Magda) y los mercados no soportados no generan avisos
+   ni candidatas para evitar ruido.
 2. El botón del panel llama `POST /api/handoffs`; el callback de Telegram usa
    el mismo endpoint a través del edge. Edge exige sesión, Origin y CSRF, y
    llama al endpoint interno de `trading-core` con `NOTIFIER_INTERNAL_TOKEN`.

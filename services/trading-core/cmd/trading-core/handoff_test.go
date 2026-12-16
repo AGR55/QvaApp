@@ -323,14 +323,14 @@ func TestNotifyBlockedHandoffSendsInlineButtonOncePerOffer(t *testing.T) {
 	payload := hunterPayload{OfferUUID: "offer-1", Coin: "BANK_CUP", Side: "buy"}
 	amount, receive, rate := parseTestDecimal("50"), parseTestDecimal("57500"), parseTestDecimal("1150")
 	consumer.notifyBlockedHandoff(ctx, payload, amount, receive, rate,
-		handoff.ReasonFiatInsufficient, "El capital fiat disponible no cubre la operación.")
+		handoff.ReasonLimitExceeded, "La operación supera el máximo QUSD permitido.")
 	select {
 	case <-sender.queuedDone:
 	case <-time.After(time.Second):
 		t.Fatal("no se encoló el aviso con botón")
 	}
 	consumer.notifyBlockedHandoff(ctx, payload, amount, receive, rate,
-		handoff.ReasonFiatInsufficient, "El capital fiat disponible no cubre la operación.")
+		handoff.ReasonLimitExceeded, "La operación supera el máximo QUSD permitido.")
 	time.Sleep(10 * time.Millisecond)
 	sender.mu.Lock()
 	defer sender.mu.Unlock()
@@ -339,8 +339,36 @@ func TestNotifyBlockedHandoffSendsInlineButtonOncePerOffer(t *testing.T) {
 	}
 	if len(sender.keyboard) != 1 || len(sender.keyboard[0]) != 1 ||
 		sender.keyboard[0][0].Text != "Pasar a Magda" ||
-		sender.keyboard[0][0].CallbackData != "handoff:offer-1:fiat_insufficient" {
+		sender.keyboard[0][0].CallbackData != "handoff:offer-1:limit_exceeded" {
 		t.Fatalf("keyboard = %#v", sender.keyboard)
+	}
+}
+
+func TestNotifyBlockedHandoffSkipsCapitalAndNonCupMarkets(t *testing.T) {
+	sender := &fakeMenuSender{queuedDone: make(chan struct{}, 4)}
+	dispatcher := newNotificationDispatcher(sender, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go dispatcher.Run(ctx)
+	consumer := &hunterConsumer{
+		notifications:   dispatcher,
+		handoff:         &handoffService{},
+		blockedNotified: map[string]time.Time{},
+	}
+	amount, receive, rate := parseTestDecimal("50"), parseTestDecimal("57500"), parseTestDecimal("1150")
+	consumer.notifyBlockedHandoff(ctx,
+		hunterPayload{OfferUUID: "offer-capital", Coin: "BANK_CUP", Side: "buy"},
+		amount, receive, rate, handoff.ReasonFiatInsufficient,
+		"El capital fiat disponible no cubre la operación.")
+	consumer.notifyBlockedHandoff(ctx,
+		hunterPayload{OfferUUID: "offer-clasica", Coin: "CLASICA", Side: "buy"},
+		amount, receive, rate, handoff.ReasonLimitExceeded,
+		"La operación supera el máximo QUSD permitido.")
+	time.Sleep(20 * time.Millisecond)
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if sender.calls != 0 {
+		t.Fatalf("no debía notificar capital ni mercado no CUP: calls=%d", sender.calls)
 	}
 }
 

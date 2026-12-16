@@ -154,15 +154,17 @@ func TestHandoffAPIListsOnlyEligibleCandidates(t *testing.T) {
 	api, _, store, cookie, _, _ := newHandoffTestAPI(t)
 	store.items = []postgres.OfferHandoffCandidate{
 		{OfferUUID: "offer-a", Coin: "BANK_CUP", Amount: "10", Receive: "11000", Rate: "1100",
-			Reason: "El capital fiat disponible no cubre la operación.", CreatedAt: 2},
-		{OfferUUID: "offer-b", Coin: "CLASICA", Amount: "5", Receive: "5", Rate: "1",
+			Reason: "La operación supera el máximo QUSD permitido.", CreatedAt: 2},
+		{OfferUUID: "offer-b", Coin: "BANK_CUP", Amount: "5", Receive: "5750", Rate: "1150",
 			Reason: "Oferta bloqueada: requisitos de la contraparte no cumplidos", CreatedAt: 1},
-		{OfferUUID: "offer-c", Coin: "ETECSA", Amount: "2", Receive: "480", Rate: "240",
+		{OfferUUID: "offer-c", Coin: "BANK_CUP", Amount: "2", Receive: "2300", Rate: "1150",
 			Reason: "El capital fiat disponible no cubre la operación.", CreatedAt: 3,
 			HandoffStatus: "pending", HandoffReason: "fiat_insufficient"},
-		{OfferUUID: "offer-d", Coin: "BANDECPREPAGO", Amount: "1", Receive: "1.1", Rate: "1.1",
+		{OfferUUID: "offer-d", Coin: "BANK_CUP", Amount: "1", Receive: "1.1", Rate: "1.1",
 			Reason: "La operación supera el máximo QUSD permitido.", CreatedAt: 4,
 			HandoffStatus: "failed", HandoffReason: "limit_exceeded", HandoffError: "cerrada"},
+		{OfferUUID: "offer-clasica", Coin: "CLASICA", Amount: "5", Receive: "5", Rate: "1",
+			Reason: "La operación supera el máximo QUSD permitido.", CreatedAt: 5},
 	}
 	recorder := handoffDo(api, http.MethodGet, handoffCandidatesPath+"?limit=10", "", cookie, "", "")
 	if recorder.Code != http.StatusOK {
@@ -184,7 +186,10 @@ func TestHandoffAPIListsOnlyEligibleCandidates(t *testing.T) {
 		if item.OfferUUID == "offer-b" {
 			t.Fatalf("no debía incluir bloqueo no traspasable: %+v", item)
 		}
-		if item.OfferUUID == "offer-a" && (!item.HandoffEligible || item.SuggestedReason != "fiat_insufficient") {
+		if item.OfferUUID == "offer-clasica" {
+			t.Fatalf("no debía incluir mercado no CUP: %+v", item)
+		}
+		if item.OfferUUID == "offer-a" && (!item.HandoffEligible || item.SuggestedReason != "limit_exceeded") {
 			t.Fatalf("offer-a = %+v", item)
 		}
 		if item.OfferUUID == "offer-c" && (item.HandoffEligible || item.HandoffStatus != "pending") {
