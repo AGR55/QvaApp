@@ -124,6 +124,17 @@ if [[ -n "$latest" ]]; then
 else
   fail "sin backup SQLite"
 fi
+latest_pg=$(find /opt/qvaapply/data/backups/postgres -maxdepth 1 -type f -name 'qvaapply-*.dump' -size +0 -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
+if [[ -n "$latest_pg" ]]; then
+  pg_age_hours=$(( ( $(date +%s) - $(stat -c %Y "$latest_pg") ) / 3600 ))
+  if (( pg_age_hours <= 48 )); then
+    pass "backup PostgreSQL reciente: $(basename "$latest_pg") (${pg_age_hours}h)"
+  else
+    warn "backup PostgreSQL con ${pg_age_hours}h: $latest_pg"
+  fi
+else
+  fail "sin backup PostgreSQL"
+fi
 disk=$(df --output=pcent /opt/qvaapply/data | tail -1 | tr -dc '0-9')
 if (( disk < 85 )); then pass "disco ${disk}%"; else warn "disco ${disk}%"; fi
 
