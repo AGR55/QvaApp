@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Panel } from "../components/common.jsx";
-import { Button, Select, Badge } from "../components/ui.jsx";
+import { Button, Badge } from "../components/ui.jsx";
+import { Select } from "../components/select.jsx";
 import { requestJson } from "../lib/http.js";
 const date=value=>new Date(value).toLocaleString();
 const number=value=>value===null?'Sin registro':Number(value).toLocaleString(undefined,{maximumFractionDigits:6});

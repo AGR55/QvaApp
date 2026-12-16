@@ -1,6 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {Panel} from '../components/common.jsx';
-import {Button,Input,Textarea,Select,Field} from '../components/ui.jsx';
+import {Button,Input,Textarea,Field} from '../components/ui.jsx';
+import {Select} from '../components/select.jsx';
 import {requestJson} from '../lib/http.js';
 import {money} from '../lib/format.js';
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, CheckCircle2, Clock3, ShieldAlert, TrendingDown, TrendingUp, WalletCards, XCircle } from "lucide-react";
+import { Activity, CheckCircle2, Clock3, ShieldAlert, Trash2, TrendingDown, TrendingUp, WalletCards, XCircle } from "lucide-react";
 import { Empty, Panel, Skeleton, ViewHead } from "../components/common.jsx";
 import { Button } from "../components/ui.jsx";
 import {
@@ -27,6 +27,7 @@ import {
   DialogTitle,
 } from "../components/ui/dialog.tsx";
 import { requestJson } from "../lib/http.js";
+import { kindLabel, stateLabel } from "../lib/labels.js";
 import { RecoveryPanel } from "./recovery-panel.jsx";
 
 export function Audit({ data, onChanged }) {
@@ -45,6 +46,9 @@ export function Audit({ data, onChanged }) {
   const [dismissAllBusy, setDismissAllBusy] = useState(false);
   const [dismissAllError, setDismissAllError] = useState("");
   const [dismissAllMessage, setDismissAllMessage] = useState("");
+  const [handoffCandidates, setHandoffCandidates] = useState([]);
+  const [handoffBusy, setHandoffBusy] = useState("");
+  const [handoffMessage, setHandoffMessage] = useState("");
   const close = useCallback(() => { if (!busy) { setDialog(null); setPreview(null); setMessage(""); } }, [busy]);
   const loadEvents = useCallback(async (requestedPage = page) => {
     setEventsLoading(true); setEventsError("");
@@ -57,8 +61,42 @@ export function Audit({ data, onChanged }) {
       return undefined;
     } finally { setEventsLoading(false); }
   }, [page]);
+  const loadHandoffCandidates = useCallback(async () => {
+    try {
+      const payload = await requestJson("/api/handoffs/candidates?limit=20");
+      setHandoffCandidates(payload.data || []);
+    } catch {
+      // La cola de mano de Magda es auxiliar; no bloquea la auditoría principal.
+    }
+  }, []);
   useEffect(() => { void loadEvents(); }, [loadEvents, data.generatedAt]);
+  useEffect(() => { void loadHandoffCandidates(); }, [loadHandoffCandidates, data.generatedAt]);
   const blocked = events?.items ?? fallbackBlocked;
+
+  const handoff = async (candidate) => {
+    if (!candidate?.offerUuid || handoffBusy) return;
+    const offerUUID = candidate.offerUuid;
+    setHandoffBusy(offerUUID);
+    setHandoffMessage("");
+    try {
+      const payload = await requestJson("/api/handoffs", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ offerUuid: offerUUID, reason: candidate.suggestedReason || "manual" }),
+      });
+      if (payload.data?.status === "failed") {
+        setHandoffMessage(`⚠️ ${payload.data?.error || payload.data?.message || "Magda no pudo aplicar la oferta."}`);
+      } else {
+        setHandoffMessage("✅ Oferta pasada a Magda.");
+      }
+      await loadHandoffCandidates();
+      void onChanged();
+    } catch (error) {
+      setHandoffMessage(error instanceof Error ? error.message : "No se pudo pasar la oferta a Magda.");
+    } finally {
+      setHandoffBusy("");
+    }
+  };
 
   const prepareDismissAll = async () => {
     setDismissAllBusy(true);
@@ -150,6 +188,7 @@ export function Audit({ data, onChanged }) {
     <div className="page-stack audit-view">
     <ViewHead
       title="Auditoría"
+      description="Salud del sistema, ofertas bloqueadas y recuperación manual de intenciones."
     />
     <div className="audit-layout">
       <div className="audit-main">
@@ -160,20 +199,44 @@ export function Audit({ data, onChanged }) {
             <Health label="Mutaciones pendientes" ok={!data.risk.usage.unresolvedMutation} value={data.risk.usage.unresolvedMutation ? "En conciliación" : "Ninguna"} />
             <Health label="Parada de emergencia" ok={!data.risk.usage.emergencyStop} value={data.risk.usage.emergencyStop ? "Activada" : "Desactivada"} />
           </dl></Panel>
-          <Panel title="Reservas de capital">{data.capitalReservations?.length ? <ol className="audit-list">{data.capitalReservations.map((item) => <li key={item.workflowId}><span>{item.market}</span><strong>{item.amount} QUSD</strong><small>{item.state}</small></li>)}</ol> : <Empty title="Sin reservas" icon={WalletCards}>No hay capital apartado por operaciones.</Empty>}</Panel>
+          <Panel title="Reservas de capital">{data.capitalReservations?.length ? <ol className="audit-list">{data.capitalReservations.map((item) => <li key={item.workflowId}><span>{item.market}</span><strong>{item.amount} QUSD</strong><small>{stateLabel(item.state)}</small></li>)}</ol> : <Empty title="Sin reservas" icon={WalletCards}>No hay capital apartado por operaciones.</Empty>}</Panel>
         </div>
-        <Panel title="Intenciones remotas">{data.mutationIntents?.length ? <ol className="audit-list">{data.mutationIntents.map((item) => <li key={item.intentId}><span>{item.kind}</span><strong>{item.state}</strong><small>{item.operationUuid || "sin UUID"} · {new Date(item.createdAt).toLocaleString("es-CU")}</small></li>)}</ol> : <Empty title="Sin intenciones remotas" icon={Clock3}>No hay acciones remotas pendientes de reconciliar.</Empty>}</Panel>
+        <Panel title="Intenciones remotas">{data.mutationIntents?.length ? <ol className="audit-list">{data.mutationIntents.map((item) => <li key={item.intentId}><span>{kindLabel(item.kind)}</span><strong>{stateLabel(item.state)}</strong><small>{item.operationUuid || "sin UUID"} · {new Date(item.createdAt).toLocaleString("es-CU")}</small></li>)}</ol> : <Empty title="Sin intenciones remotas" icon={Clock3}>No hay acciones remotas pendientes de reconciliar.</Empty>}</Panel>
         <RecoveryPanel onChanged={onChanged} />
         <Panel title="Registro de auditoría">{data.activity?.length ? <ol className="audit-list timeline-list">{data.activity.map((item, index) => <li key={`${item.createdAt}-${index}`}><span>{item.action}</span><strong>{item.detail}</strong><small>{new Date(item.createdAt).toLocaleString("es-CU")}</small></li>)}</ol> : <Empty title="Sin actividad reciente" icon={Activity}>Las acciones registradas aparecerán aquí.</Empty>}</Panel>
       </div>
       <aside className="blocked-rail" aria-label="Ofertas bloqueadas pendientes">
-        <div className="blocked-rail-head"><div><h2>Ofertas bloqueadas</h2></div><span className="count-badge">{events?.pending ?? blocked.length}</span></div>
+        <div className="blocked-rail-head"><div><h2>Ofertas bloqueadas</h2><p>Decisiones que requieren tu revisión.</p></div><span className="count-badge">{events?.pending ?? blocked.length}</span></div>
         <Button variant="outline" size="sm" disabled={dismissAllBusy || eventsLoading || !events?.pending} onClick={() => void prepareDismissAll()}>
+          <Trash2 aria-hidden="true" />
           {dismissAllBusy ? "Preparando…" : "Descartar todas"}
         </Button>
         {dismissAllMessage ? <p className="recovery-message" role="status">{dismissAllMessage}</p> : null}
         {dismissAllError ? <div className="resource-error" role="alert"><p>{dismissAllError}</p></div> : null}
         {eventsError ? <div className="resource-error" role="alert"><p>{eventsError}</p><Button variant="secondary" size="sm" onClick={() => void loadEvents()}>Reintentar</Button></div> : null}
+        {handoffCandidates.length ? <section className="handoff-candidates" aria-label="Ofertas para Magda">
+          <div className="blocked-rail-head"><div><h2>Pasar a Magda</h2><p>Ofertas bloqueadas que Magda puede tomar con su cuenta.</p></div><span className="count-badge">{handoffCandidates.filter((item) => item.handoffEligible).length}</span></div>
+          {handoffMessage ? <p className="recovery-message" role="status">{handoffMessage}</p> : null}
+          {handoffCandidates.map((candidate) => {
+            const pending = candidate.handoffStatus === "pending" || candidate.handoffStatus === "applied";
+            const buying = candidate.side === "sell";
+            return <Card key={candidate.offerUuid} className="blocked-card" size="sm">
+              <CardHeader><header><span className={`offer-side ${buying ? "buy" : "sell"}`}>{buying ? "Comprar QUSD" : "Vender QUSD"}</span><time><Clock3 />{relativeTime(candidate.createdAt)}</time></header></CardHeader>
+              <CardContent>
+                <div className="blocked-value"><strong>{Number(candidate.amount).toFixed(2)} QUSD</strong><span>{Number(candidate.receive).toLocaleString("es-CU")} · {candidate.coin}</span></div>
+                <p className="blocked-reason"><ShieldAlert />{candidate.reason}</p>
+                {candidate.handoffStatus ? <p className="muted">Estado: {handoffStatusLabel(candidate.handoffStatus)}{candidate.handoffError ? ` · ${candidate.handoffError}` : ""}</p> : null}
+              </CardContent>
+              <CardFooter className="blocked-actions">
+                {pending ? <span className="muted">{candidate.handoffStatus === "pending" ? "En espera en Magda" : "Aplicada por Magda"}</span> :
+                  candidate.handoffStatus === "failed" ? <span className="muted">Falló en Magda · puedes reconsiderarla en QvaApply</span> :
+                  <Button variant="primary" size="sm" disabled={handoffBusy === candidate.offerUuid || !candidate.handoffEligible} onClick={() => void handoff(candidate)}>
+                    {handoffBusy === candidate.offerUuid ? "Pasando…" : "Pasar a Magda"}
+                  </Button>}
+              </CardFooter>
+            </Card>;
+          })}
+        </section> : null}
         {eventsLoading && !events ? <Skeleton rows={3} label="Cargando ofertas bloqueadas" /> : null}
         {blocked.length ? blocked.map((offer) => <BlockedCard key={offer.id ?? offer.uuid} offer={offer} onReview={() => void review(offer)} onDismiss={() => setDialog({ kind: "dismiss", offer })} />) : !eventsLoading ? <Empty title="Cola despejada" icon={CheckCircle2}>No hay ofertas esperando tu decisión.</Empty> : null}
         {events && events.total > events.pageSize ? <nav className="pagination" aria-label="Páginas de ofertas bloqueadas"><Button variant="outline" size="sm" disabled={page === 1 || eventsLoading} onClick={() => setPage((value) => Math.max(1, value - 1))}>Anterior</Button><span>{page} / {Math.ceil(events.total / events.pageSize)}</span><Button variant="outline" size="sm" disabled={page * events.pageSize >= events.total || eventsLoading} onClick={() => setPage((value) => value + 1)}>Siguiente</Button></nav> : null}
@@ -250,3 +313,4 @@ function optionalMoney(value) {
 
 function Health({ label, ok, value }) { return <div><dt>{ok === null || ok === undefined ? <Clock3 aria-hidden="true" /> : ok ? <CheckCircle2 aria-hidden="true" /> : <XCircle aria-hidden="true" />}{label}</dt><dd className={ok === false ? "danger" : ""}>{value}</dd></div>; }
 function relativeTime(timestamp) { const minutes = Math.max(0, Math.round((Date.now() - timestamp) / 60_000)); return minutes < 1 ? "ahora" : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h`; }
+function handoffStatusLabel(status) { return { pending: "En espera en Magda", applied: "Aplicada por Magda", failed: "Falló en Magda" }[status] || status; }

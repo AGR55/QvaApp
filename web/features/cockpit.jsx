@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { AlertOctagon, Pause, Play } from "lucide-react";
 import {
   Freshness,
@@ -14,6 +14,24 @@ import { Button } from "../components/ui.jsx";
 export function Cockpit({ data, label, unit, onChanged, resources }) {
   const first = data.rankings.potential?.[0];
   const applyReadyAt = data.state.mutationBudget?.applyReadyAt ?? 0;
+  const priceDeviationGroups = useMemo(() => {
+    const groups = new Map();
+    for (const item of data.priceAlerts?.items ?? []) {
+      const group = groups.get(item.coin) ?? {
+        coin: item.coin,
+        label: item.label,
+        currency: item.currency,
+        items: [],
+      };
+      group.items.push(item);
+      groups.set(item.coin, group);
+    }
+    return [...groups.values()];
+  }, [data.priceAlerts]);
+  const deviationText = (item) =>
+    item.valid
+      ? `${item.percent >= 0 ? "+" : ""}${item.percent.toFixed(1)}%`
+      : "—";
   const [status, setStatus] = useState("");
   const control = async (change) => {
     setStatus("Aplicando control…");
@@ -33,6 +51,7 @@ export function Cockpit({ data, label, unit, onChanged, resources }) {
     <div className="page-stack">
       <ViewHead
         title="Cockpit"
+        description="Estado operativo, liquidez y límites en una sola lectura."
       />
       <section className="control-deck" aria-label="Controles operativos">
         <div>
@@ -73,10 +92,12 @@ export function Cockpit({ data, label, unit, onChanged, resources }) {
       ) : null}
       <div className="freshness-row">
         <Freshness
+          label="Balance"
           state={resources.balance}
           cachedAt={data.freshness?.balance}
         />
         <Freshness
+          label="Ofertas"
           state={resources.ownOffers}
           cachedAt={data.freshness?.ownOffers}
         />
@@ -101,13 +122,53 @@ export function Cockpit({ data, label, unit, onChanged, resources }) {
                 <b>{money(rate ? availability.available / rate : 0)} QUSD</b>
               </p>
               <small>
-                {money(availability.committed)} comprometidos · límite{" "}
-                {money(rate, unit(market.code) === "USD" ? 4 : 2)}
+                <span>{money(availability.committed)} comprometidos</span>
+                <span>límite {money(rate, unit(market.code) === "USD" ? 4 : 2)}</span>
               </small>
             </article>
           );
         })}
       </div>
+      <Panel
+        title="Desvíos vs mediana"
+        description={`Umbral ${data.priceAlerts?.percent ?? 3}% · verde dentro o a favor, rojo en contra${data.priceAlerts?.enabled === false ? " · avisos pausados" : ""}`}
+        wide
+      >
+        <div className="market-grid">
+          {priceDeviationGroups.map((group) => (
+            <article className="market-card" key={group.coin}>
+              <span>
+                {group.label || label(group.coin)} · {group.currency}
+              </span>
+              {group.items.map((item) => (
+                <p key={item.side}>
+                  {item.side === "buy" ? "Compra" : "Venta"}{" "}
+                  <b
+                    className={
+                      item.status === "red"
+                        ? "negative-value"
+                        : "positive-value"
+                    }
+                  >
+                    {deviationText(item)}
+                  </b>
+                  <small>
+                    {item.valid
+                      ? ` vs ${money(item.reference, unit(item.coin) === "USD" ? 4 : 2)} · ${item.count} ${item.count === 1 ? "oferta" : "ofertas"}`
+                      : " · sin mediana"}
+                  </small>
+                </p>
+              ))}
+            </article>
+          ))}
+          {!priceDeviationGroups.length ? (
+            <article className="market-card">
+              <span>Sin datos</span>
+              <strong>Esperando ofertas del mercado</strong>
+            </article>
+          ) : null}
+        </div>
+      </Panel>
       <Panel
         title="Consumo de límites globales"
         wide
